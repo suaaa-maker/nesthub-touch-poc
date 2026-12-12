@@ -53,6 +53,8 @@
     'use strict';
     const CHANNEL = 'urn:x-cast:com.example.nesthub.desktopmirror';
     const MAX_IMAGE_LENGTH = 36_000;
+    const CHUNK_SIZE = 48_000;
+    const MAX_HD_IMAGE_LENGTH = CHUNK_SIZE * 8;
     const FRAME_INTERVAL_MS = 500;
     const FRAME_SIZES = [[1024, 600], [768, 450], [640, 375], [512, 300], [384, 225]];
     const HOME_BRIDGE = 'nesthub-home-v1';
@@ -210,10 +212,27 @@
       if (data?.kind === 'preview-ready' && !capture) {
         output = { type: 'preview', send: async message => previewChannel.postMessage(message) };
         displayStatus.textContent = '本機 Hub 預覽已連線';
+        requestHdSupport(output);
         updateButtons();
       }
-      receiveInput('preview', data);
+      receiveOutputMessage('preview', data);
     };
+
+    function requestHdSupport(destination) {
+      const now = performance.now();
+      if (!dashboard || destination.hd || now - (destination.lastProbe ?? -Infinity) < 1_500) return;
+      destination.lastProbe = now;
+      destination.send({ kind: 'hello', frameChunks: 1 }).catch(() => {});
+    }
+
+    function receiveOutputMessage(type, data) {
+      if (output?.type !== type) return;
+      if (dashboard && data?.kind === 'capabilities' && data.frameChunks === 1) {
+        output.hd = true;
+        return;
+      }
+      receiveInput(type, data);
+    }
 
     function stopCapture(reason) {
       const previous = capture;
@@ -237,12 +256,13 @@
       session.addMessageListener(CHANNEL, onCastMessage);
       output = { type: 'cast', send: message => current.sendMessage(CHANNEL, message) };
       displayStatus.textContent = `已連線：${session.getCastDevice()?.friendlyName || 'Nest Hub'}`;
+      requestHdSupport(output);
       updateButtons();
     }
 
     function onCastMessage(namespace, raw) {
       if (namespace !== CHANNEL) return;
-      try { receiveInput('cast', typeof raw === 'string' ? JSON.parse(raw) : raw); }
+      try { receiveOutputMessage('cast', typeof raw === 'string' ? JSON.parse(raw) : raw); }
       catch (_) { /* Ignore malformed messages. */ }
     }
 
@@ -334,21 +354,49 @@
       castButton.disabled = false;
     };
 
+    function encodeHdImage() {
+      // Preserve the dashboard's text and line art losslessly when it fits.
+      const png = canvas.toDataURL('image/png');
+      if (png.length <= MAX_HD_IMAGE_LENGTH) return png;
+      for (const quality of [.94, .86, .74]) {
+        const jpeg = canvas.toDataURL('image/jpeg', quality);
+        if (jpeg.length <= MAX_HD_IMAGE_LENGTH) return jpeg;
+      }
+      return null;
+    }
+
+    async function transmitImage(destination, active, id, image, hd) {
+      const stream = active.id;
+      if (!hd) {
+        await destination.send({ kind: 'frame', id, stream, image });
+        return;
+      }
+      const total = Math.ceil(image.length / CHUNK_SIZE);
+      for (let index = 0; index < total; index++) {
+        if (capture !== active || output !== destination) return;
+        await destination.send({ kind: 'frame-chunk', stream, id, index, total,
+          data: image.slice(index * CHUNK_SIZE, (index + 1) * CHUNK_SIZE) });
+      }
+    }
+
     async function sendFrame() {
       const active = capture;
-      if (!active || active.sending || !video.videoWidth ||
+      const destination = output;
+      if (!active || !destination || active.sending || !video.videoWidth ||
           video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) return;
       if (active.track.getCaptureHandle()?.handle !== active.handle) return stopCapture('分享分頁已關閉或更換。');
       active.sending = true;
       try {
         const home = active.mode === 'home';
         const geometry = home ? await homeRequest('viewport') : demoLayout;
-        if (!geometry || capture !== active) return;
+        if (!geometry || capture !== active || output !== destination) return;
+        requestHdSupport(destination);
+        const hd = dashboard && destination.hd;
         const { videoWidth, videoHeight } = video;
         const { width, height, layout, area } = geometry;
         if (Math.abs(videoWidth / videoHeight - width / height) > .03 * (width / height)) return;
         let box, image;
-        for (const [frameWidth, frameHeight] of FRAME_SIZES) {
+        for (const [frameWidth, frameHeight] of hd ? FRAME_SIZES.slice(0, 1) : FRAME_SIZES) {
           canvas.width = frameWidth;
           canvas.height = frameHeight;
           if (home) {
@@ -368,20 +416,28 @@
             drawing.drawImage(video, area.left * scaleX, area.top * scaleY,
               area.width * scaleX, area.height * scaleY, 0, 0, frameWidth, frameHeight);
           }
-          image = canvas.toDataURL('image/jpeg', .65);
-          if (image.length <= MAX_IMAGE_LENGTH) break;
+          image = hd ? encodeHdImage() : canvas.toDataURL('image/jpeg', .65);
+          if (hd || image.length <= MAX_IMAGE_LENGTH) break;
         }
-        if (image.length > MAX_IMAGE_LENGTH) image = canvas.toDataURL('image/jpeg', .42);
-        if (image.length > MAX_IMAGE_LENGTH) return;
-        if (image === active.lastImage && performance.now() - active.lastSent < 1_500) return;
+        if (!hd && image.length > MAX_IMAGE_LENGTH) image = canvas.toDataURL('image/jpeg', .42);
+        if (!image || (!hd && image.length > MAX_IMAGE_LENGTH)) return;
+        if (image === active.lastImage && hd === active.lastHd && layout === active.lastLayout &&
+            performance.now() - active.lastSent < 1_500) return;
         const id = ++active.frameId;
         active.frames.set(id, { layout, box, width, height, time: performance.now() });
         if (active.frames.size > 12) active.frames.delete(active.frames.keys().next().value);
-        await output.send({ kind: 'frame', id, stream: active.id, image });
+        await transmitImage(destination, active, id, image, hd);
+        const sent = active.frames.get(id);
+        if (sent) sent.time = performance.now();
         active.lastImage = image;
+        active.lastHd = hd;
+        active.lastLayout = layout;
         active.lastSent = performance.now();
         if (capture === active) {
-          shareStatus.textContent = `分享中 · 影格 ${canvas.width} × ${canvas.height} · ${home ? 'Google Home' : tabLabel}`;
+          const mode = dashboard ? (hd ? '高畫質' : '相容模式') : home ? 'Google Home' : tabLabel;
+          const sourceSmall = hd && (area.width * videoWidth / width < 1023 || area.height * videoHeight / height < 599);
+          shareStatus.textContent = `分享中 · ${mode} ${canvas.width} × ${canvas.height}` +
+            (sourceSmall ? ' · 來源畫面偏小，請最大化 Chrome' : '');
         }
       } catch (error) {
         if (capture === active) stopCapture(`畫面傳送失敗：${error?.code || error?.message || error}`);
@@ -399,7 +455,9 @@
       let track;
       try {
         const stream = await navigator.mediaDevices.getDisplayMedia({
-          video: { displaySurface: 'browser' }, audio: false, selfBrowserSurface: 'exclude', surfaceSwitching: 'exclude'
+          video: dashboard ? { displaySurface: 'browser', width: { ideal: 1920 }, height: { ideal: 1080 } }
+            : { displaySurface: 'browser' },
+          audio: false, selfBrowserSurface: 'exclude', surfaceSwitching: 'exclude'
         });
         [track] = stream.getVideoTracks();
         if (!track || track.getCaptureHandle()?.handle !== handle || output !== destination || source !== mode) {
