@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Nest Hub 分頁觸控 v4</title>
+  <title>Nest Hub 高畫質接收端 v6</title>
   <style>
     :root { font: 20px/1.4 system-ui, sans-serif; color: #edf5ff; background: #0b1322; }
     * { box-sizing: border-box; }
@@ -26,12 +26,15 @@
     'use strict';
     const CHANNEL = 'urn:x-cast:com.example.nesthub.desktopmirror';
     const MAX_IMAGE_LENGTH = 36_000;
+    const CHUNK_SIZE = 48_000;
+    const MAX_CHUNKS = 8;
     const SWIPE_THRESHOLD = 12;
     const stage = document.querySelector('#stage');
     const status = document.querySelector('#status');
     let owner = null;
     let visibleFrame = null;
     let pendingImage = null;
+    let incoming = null;
     let expiry;
     let sendToSender;
     let gesture = null;
@@ -39,33 +42,68 @@
 
     function clearFrame() {
       clearTimeout(expiry);
-      pendingImage = visibleFrame = owner = null;
+      pendingImage = visibleFrame = owner = incoming = null;
       if (gesture) cancelGesture();
       stage.replaceChildren();
       status.hidden = false;
       status.textContent = '分頁觸控測試 · 等待 Windows 分享畫面';
     }
 
-    function acceptMessage(sender, data) {
-      if (typeof sender !== 'string' || !sender || !data || (owner && owner !== sender)) return;
-      if (data.kind === 'stop') return clearFrame();
-      if (data.kind !== 'frame' || !Number.isSafeInteger(data.id) ||
-          typeof data.stream !== 'string' || typeof data.image !== 'string' ||
-          data.image.length > MAX_IMAGE_LENGTH ||
-          !/^data:image\/jpeg;base64,[a-zA-Z0-9+/]+={0,2}$/.test(data.image)) return;
-      owner = sender;
+    function refreshExpiry() {
       clearTimeout(expiry);
-      expiry = setTimeout(clearFrame, 4_500);
+      expiry = setTimeout(clearFrame, 5_500);
+    }
+
+    function showFrame(sender, id, stream, source) {
+      owner = sender;
+      refreshExpiry();
       const image = new Image();
       image.alt = 'Chrome 測試分頁畫面';
       pendingImage = image;
       image.onload = () => {
         if (pendingImage !== image) return;
-        visibleFrame = { id: data.id, stream: data.stream, image };
+        visibleFrame = { id, stream, image };
         stage.replaceChildren(image);
         status.hidden = true;
       };
-      image.src = data.image;
+      image.src = source;
+    }
+
+    function acceptChunk(sender, { id, stream, index, total, data }) {
+      if (!Number.isInteger(index) || !Number.isInteger(total) || total < 1 || total > MAX_CHUNKS ||
+          index < 0 || index >= total || typeof data !== 'string' || !data.length || data.length > CHUNK_SIZE ||
+          (index < total - 1 && data.length !== CHUNK_SIZE)) return;
+      if (index === 0) {
+        if (!/^data:image\/(png|jpeg);base64,/.test(data)) return;
+        incoming = { sender, id, stream, total, parts: [] };
+      }
+      if (!incoming || incoming.sender !== sender || incoming.id !== id || incoming.stream !== stream ||
+          incoming.total !== total || incoming.parts.length !== index) return;
+      incoming.parts.push(data);
+      owner = sender;
+      refreshExpiry();
+      if (incoming.parts.length !== total) return;
+      const source = incoming.parts.join('');
+      incoming = null;
+      if (/^data:image\/(png|jpeg);base64,[a-zA-Z0-9+/]+={0,2}$/.test(source)) showFrame(sender, id, stream, source);
+    }
+
+    function acceptMessage(sender, data) {
+      if (typeof sender !== 'string' || !sender || !data || (owner && owner !== sender)) return;
+      if (data.kind === 'hello' && data.frameChunks === 1) {
+        sendToSender(sender, { kind: 'capabilities', frameChunks: 1 });
+        return;
+      }
+      if (data.kind === 'stop') return clearFrame();
+      if (!Number.isSafeInteger(data.id) || data.id < 1 || typeof data.stream !== 'string' ||
+          !data.stream.length || data.stream.length > 80 ||
+          (visibleFrame?.stream === data.stream && data.id <= visibleFrame.id)) return;
+      if (data.kind === 'frame-chunk') return acceptChunk(sender, data);
+      if (data.kind === 'frame' && typeof data.image === 'string' && data.image.length <= MAX_IMAGE_LENGTH &&
+          /^data:image\/jpeg;base64,[a-zA-Z0-9+/]+={0,2}$/.test(data.image)) {
+        incoming = null;
+        showFrame(sender, data.id, data.stream, data.image);
+      }
     }
 
     function pointOnImage(event, frame) {
@@ -178,7 +216,7 @@
         context.start({
           skipPlayersLoad: true,
           disableIdleTimeout: true,
-          versionCode: 4,
+          versionCode: 6,
           uiConfig: { touchScreenOptimizedApp: true },
           customNamespaces: { [CHANNEL]: framework.system.MessageType.JSON }
         });
