@@ -1,0 +1,439 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Nest Hub 分頁觸控 Sender</title>
+  <style>
+    :root { font: 16px/1.5 system-ui, sans-serif; color: #f1f5ff; background: #101a2c; }
+    body { max-width: 730px; margin: 0 auto; padding: 24px; }
+    h1 { font-size: 28px; }
+    section { padding: 16px; margin: 14px 0; border: 1px solid #435b7a; border-radius: 14px; background: #19263c; }
+    h2 { font-size: 18px; margin: 0 0 10px; }
+    .row { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
+    input, button { padding: 9px 12px; border: 1px solid #6384ac; border-radius: 8px; font: inherit; }
+    input { width: 11em; background: #0c182b; color: inherit; }
+    button { color: #12304a; background: #b3ddf9; cursor: pointer; font-weight: 650; }
+    button:disabled { opacity: .5; cursor: not-allowed; }
+    p { color: #bdd1ee; margin: 8px 0 0; }
+    #ack { color: #a1efd6; }
+  </style>
+</head>
+<body>
+  <h1 id="heading">Nest Hub 分頁觸控測試</h1>
+  <section>
+    <h2>1. 選擇 Chrome 分頁</h2>
+    <div class="row">
+      <button id="home" type="button">連接 Google Home 分頁</button>
+      <button id="demo" type="button">開啟「住家分頁測試」</button>
+      <a id="dashboard-settings" href="dashboard.html" target="_blank" rel="noopener" hidden style="color:inherit">預覽／編輯版面</a>
+    </div>
+    <p id="demo-status" role="status">使用 Google Home 前，先在該分頁按一下 Nest Hub 擴充功能。</p>
+  </section>
+  <section>
+    <h2>2. 選擇顯示位置</h2>
+    <div class="row">
+      <button id="preview" type="button">在電腦模擬 Hub</button>
+      <input id="app-id" maxlength="8" placeholder="Custom App ID" aria-label="Custom Receiver App ID">
+      <button id="cast" type="button" disabled>連到 Nest Hub</button>
+    </div>
+    <p id="display-status" role="status">可先在電腦模擬 Hub</p>
+  </section>
+  <section>
+    <h2>3. 分享 Chrome 分頁</h2>
+    <div class="row">
+      <button id="share" type="button" disabled>分享所選分頁</button>
+      <button id="stop" type="button" disabled>停止分享</button>
+    </div>
+    <p id="share-status" role="status">在 Chrome 分享視窗選擇第 1 步連接的分頁。</p>
+    <p id="ack" role="status">等待觸控確認</p>
+  </section>
+  <script>
+  (() => {
+    'use strict';
+    const CHANNEL = 'urn:x-cast:com.example.nesthub.desktopmirror';
+    const MAX_IMAGE_LENGTH = 36_000;
+    const FRAME_INTERVAL_MS = 500;
+    const FRAME_SIZES = [[1024, 600], [768, 450], [640, 375], [512, 300], [384, 225]];
+    const HOME_BRIDGE = 'nesthub-home-v1';
+    const byId = id => document.getElementById(id);
+    const demoStatus = byId('demo-status');
+    const displayStatus = byId('display-status');
+    const shareStatus = byId('share-status');
+    const captureButton = byId('share');
+    const stopButton = byId('stop');
+    const castButton = byId('cast');
+    const appInput = byId('app-id');
+    const params = new URLSearchParams(location.search);
+    const dashboard = params.get('dashboard') === '1';
+    const tabLabel = dashboard ? 'Nest Hub 家庭面板（投放來源）' : '住家分頁測試';
+    appInput.value = params.get('appId') || localStorage.getItem('mirrorAppId') || '';
+    if (dashboard) {
+      document.title = byId('heading').textContent = 'Nest Hub 家庭面板 · Chromecast 中繼';
+      byId('home').hidden = true;
+      byId('dashboard-settings').hidden = false;
+      byId('demo').textContent = '開啟家庭面板分頁';
+      demoStatus.textContent = '面板使用 1024 × 600 固定排版。';
+      displayStatus.textContent = '使用先前能投放 Windows 分頁的鏡像 App ID。';
+      shareStatus.textContent = `在 Chrome 分享視窗選擇「${tabLabel}」。`;
+    }
+
+    if (!isSecureContext || !navigator.mediaDevices?.getDisplayMedia ||
+        !window.MediaStreamTrack?.prototype.getCaptureHandle || !window.BroadcastChannel) {
+      shareStatus.textContent = '請從啟動腳本的本機網址使用最新版 Windows Chrome。';
+      return;
+    }
+
+    const key = crypto.randomUUID();
+    const homeKey = crypto.randomUUID();
+    const demoChannel = new BroadcastChannel(`desk-demo-${key}`);
+    const previewChannel = new BroadcastChannel(`desk-preview-${key}`);
+    const video = document.createElement('video');
+    video.muted = true;
+    const canvas = document.createElement('canvas');
+    const drawing = canvas.getContext('2d', { alpha: false });
+    let demoLayout;
+    let source;
+    let pairingHome = false;
+    let output;
+    let session;
+    let castContext;
+    let configuredId;
+    let capture;
+    let pendingCapture = false;
+    let interval;
+
+    function updateButtons() {
+      captureButton.disabled = !source || !output || !!capture || pendingCapture || pairingHome;
+      stopButton.disabled = !capture;
+      captureButton.textContent = source === 'home' ? '分享 Google Home 分頁' : dashboard ? '分享家庭面板分頁' : '分享測試分頁';
+      byId('home').textContent = source === 'home' ? '解除 Google Home 配對' : '連接 Google Home 分頁';
+      byId('home').disabled = pairingHome || pendingCapture;
+      byId('demo').disabled = pairingHome || pendingCapture;
+      byId('preview').disabled = pendingCapture;
+    }
+
+    function homeRequest(method, point) {
+      const id = crypto.randomUUID();
+      return new Promise((resolve, reject) => {
+        const finish = () => {
+          clearTimeout(timeout);
+          window.removeEventListener('message', onReply);
+        };
+        const onReply = event => {
+          const data = event.data;
+          if (event.source !== window || event.origin !== location.origin || data?.channel !== HOME_BRIDGE ||
+              data.direction !== 'reply' || data.id !== id) return;
+          finish();
+          if (data.reply?.ok) resolve(data.reply.value);
+          else reject(new Error(data.reply?.error || '擴充功能沒有回覆。'));
+        };
+        const timeout = setTimeout(() => {
+          finish();
+          reject(new Error('找不到 Google Home 擴充功能。載入後請重新整理此頁。'));
+        }, 3_500);
+        window.addEventListener('message', onReply);
+        window.postMessage({ channel: HOME_BRIDGE, direction: 'request', id, key: homeKey, method, point }, location.origin);
+      });
+    }
+
+    function releaseHome() {
+      if (source !== 'home') return;
+      source = null;
+      demoStatus.textContent = 'Google Home 已解除配對。要再用時，請重新按擴充功能。';
+      homeRequest('release').catch(() => {});
+    }
+
+    function rectangleIsValid(point) {
+      return [point.x, point.y].every(n => Number.isFinite(n) && n >= 0 && n < 1);
+    }
+
+    function receiveInput(source, point) {
+      if (!capture || output?.type !== source || !['tap', 'scroll'].includes(point?.kind) ||
+          point.stream !== capture.id || !rectangleIsValid(point)) return;
+      const active = capture;
+      const frame = active.frames.get(point.id);
+      if (!frame || performance.now() - frame.time > 4_000) return;
+      if (active.mode === 'home') {
+        if (active.inputPending || point.id <= (active.lastInputFrame || 0) ||
+            active.track.getCaptureHandle()?.handle !== active.handle) return;
+        const { box, width, height } = frame;
+        const x = (point.x - box.left) / box.width;
+        const y = (point.y - box.top) / box.height;
+        if (!rectangleIsValid({ x, y })) return;
+        const payload = { x, y, width, height };
+        if (point.kind === 'scroll') {
+          if (![point.deltaX, point.deltaY].every(Number.isFinite)) return;
+          payload.deltaX = Math.max(-1, Math.min(1, point.deltaX / box.width));
+          payload.deltaY = Math.max(-1, Math.min(1, point.deltaY / box.height));
+        }
+        active.inputPending = true;
+        active.lastInputFrame = active.frameId;
+        homeRequest(point.kind, payload).then(() => {
+          if (capture !== active) return;
+          if (point.kind === 'scroll') {
+            byId('ack').textContent = '已送出捲動到 Google Home';
+          } else {
+            active.taps = (active.taps || 0) + 1;
+            byId('ack').textContent = `已送到 Google Home · ${active.taps} 次`;
+          }
+        }).catch(error => {
+          if (capture === active) byId('ack').textContent = error.message;
+        }).finally(() => { active.inputPending = false; });
+        return;
+      }
+      if (frame.layout !== demoLayout?.layout || (point.kind === 'scroll' && !dashboard)) return;
+      if (dashboard && (active.lastInputFrame === point.id || (point.kind === 'scroll' &&
+          ![point.deltaX, point.deltaY].every(n => Number.isFinite(n) && Math.abs(n) <= 1)))) return;
+      active.lastInputFrame = point.id;
+      demoChannel.postMessage({ kind: point.kind, layout: frame.layout, x: point.x, y: point.y,
+        deltaX: point.deltaX, deltaY: point.deltaY });
+    }
+
+    demoChannel.onmessage = ({ data }) => {
+      if (data?.kind === 'layout') {
+        if (!data.area || ![data.width, data.height, data.area.width, data.area.height]
+            .every(n => Number.isFinite(n) && n > 0)) return;
+        demoLayout = data;
+        if (source === 'demo' || (!source && !pairingHome)) {
+          source = 'demo';
+          demoStatus.textContent = `已連到「${tabLabel}」`;
+        }
+        updateButtons();
+      }
+      if (source === 'demo' && data?.kind === 'ack') {
+        const action = dashboard ? `已操作「${data.label}」` : `已切換到${data.room}`;
+        byId('ack').textContent = `${action} · 收到 Hub 點擊 ${data.count} 次`;
+      }
+    };
+    previewChannel.onmessage = ({ data }) => {
+      if (data?.kind === 'preview-ready' && !capture) {
+        output = { type: 'preview', send: async message => previewChannel.postMessage(message) };
+        displayStatus.textContent = '本機 Hub 預覽已連線';
+        updateButtons();
+      }
+      receiveInput('preview', data);
+    };
+
+    function stopCapture(reason) {
+      const previous = capture;
+      capture = null;
+      clearInterval(interval);
+      video.pause();
+      video.srcObject = null;
+      previous?.track.stop();
+      if (previous?.mode === 'home') releaseHome();
+      if (previous && output) output.send({ kind: 'stop' }).catch(() => {});
+      shareStatus.textContent = reason;
+      updateButtons();
+    }
+
+    function attachSession() {
+      const current = castContext.getCurrentSession();
+      if (!current || (current === session && output?.type === 'cast')) return;
+      if (capture) stopCapture('顯示位置已變更，請重新分享分頁。');
+      if (session) session.removeMessageListener(CHANNEL, onCastMessage);
+      session = current;
+      session.addMessageListener(CHANNEL, onCastMessage);
+      output = { type: 'cast', send: message => current.sendMessage(CHANNEL, message) };
+      displayStatus.textContent = `已連線：${session.getCastDevice()?.friendlyName || 'Nest Hub'}`;
+      updateButtons();
+    }
+
+    function onCastMessage(namespace, raw) {
+      if (namespace !== CHANNEL) return;
+      try { receiveInput('cast', typeof raw === 'string' ? JSON.parse(raw) : raw); }
+      catch (_) { /* Ignore malformed messages. */ }
+    }
+
+    byId('demo').addEventListener('click', () => {
+      if (capture) stopCapture('已重新開啟來源分頁。');
+      releaseHome();
+      demoLayout = null;
+      source = null;
+      const filename = dashboard ? 'dashboard.html' : 'mirror-demo.html';
+      const demoWindow = window.open(`${filename}?pair=${key}`, dashboard ? 'nest-hub-dashboard' : 'nest-hub-mirror-demo');
+      demoStatus.textContent = demoWindow ? `正在開啟「${tabLabel}」…` : '請允許這個本機頁面開啟新分頁。';
+      demoChannel.postMessage({ kind: 'probe' });
+      updateButtons();
+    });
+
+    byId('home').addEventListener('click', async () => {
+      if (source === 'home') {
+        if (capture) stopCapture('已停止 Google Home 分享。');
+        releaseHome();
+        updateButtons();
+        return;
+      }
+      if (capture) stopCapture('已切換來源。');
+      pairingHome = true;
+      updateButtons();
+      try {
+        await homeRequest('pair');
+        source = 'home';
+        demoStatus.textContent = '已連到授權的 Google Home 分頁。';
+      } catch (error) {
+        demoStatus.textContent = error.message;
+      } finally {
+        pairingHome = false;
+        updateButtons();
+      }
+    });
+
+    byId('preview').addEventListener('click', () => {
+      if (capture) stopCapture('顯示位置已變更，請重新分享分頁。');
+      output = null;
+      updateButtons();
+      const previewWindow = window.open(`mirror-receiver.html?preview=${key}`, 'nest-hub-mirror-preview');
+      if (!previewWindow) displayStatus.textContent = '請允許這個本機頁面開啟新分頁。';
+    });
+
+    // Start requestSession in the click handler to preserve Chrome's user activation.
+    castButton.addEventListener('click', async () => {
+      const id = appInput.value.trim().toUpperCase();
+      if (!/^[0-9A-F]{8}$/.test(id)) {
+        displayStatus.textContent = '請輸入此測試 Receiver 的 8 碼 App ID。';
+        return;
+      }
+      if (configuredId && id !== configuredId) {
+        localStorage.setItem('mirrorAppId', id);
+        const url = new URL(location.href);
+        url.searchParams.set('appId', id);
+        location.replace(url);
+        return;
+      }
+      try {
+        localStorage.setItem('mirrorAppId', id);
+        if (!configuredId) {
+          castContext.setOptions({ receiverApplicationId: id, autoJoinPolicy: chrome.cast.AutoJoinPolicy.TAB_AND_ORIGIN_SCOPED });
+          configuredId = id;
+        }
+        if (!castContext.getCurrentSession()) await castContext.requestSession();
+        attachSession();
+      } catch (error) {
+        displayStatus.textContent = `Cast 未連線：${error?.code || error?.message || error}`;
+      }
+    });
+
+    window.__onGCastApiAvailable = available => {
+      if (!available) return;
+      const framework = cast.framework;
+      castContext = framework.CastContext.getInstance();
+      castContext.addEventListener(framework.CastContextEventType.SESSION_STATE_CHANGED, event => {
+        if ([framework.SessionState.SESSION_STARTED, framework.SessionState.SESSION_RESUMED].includes(event.sessionState)) attachSession();
+        if (event.sessionState !== framework.SessionState.SESSION_ENDED) return;
+        session?.removeMessageListener(CHANNEL, onCastMessage);
+        session = null;
+        if (output?.type === 'cast') {
+          stopCapture('Cast 已中斷。');
+          output = null;
+          displayStatus.textContent = 'Nest Hub 已離線';
+          updateButtons();
+        }
+      });
+      castButton.disabled = false;
+    };
+
+    async function sendFrame() {
+      const active = capture;
+      if (!active || active.sending || !video.videoWidth ||
+          video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) return;
+      if (active.track.getCaptureHandle()?.handle !== active.handle) return stopCapture('分享分頁已關閉或更換。');
+      active.sending = true;
+      try {
+        const home = active.mode === 'home';
+        const geometry = home ? await homeRequest('viewport') : demoLayout;
+        if (!geometry || capture !== active) return;
+        const { videoWidth, videoHeight } = video;
+        const { width, height, layout, area } = geometry;
+        if (Math.abs(videoWidth / videoHeight - width / height) > .03 * (width / height)) return;
+        let box, image;
+        for (const [frameWidth, frameHeight] of FRAME_SIZES) {
+          canvas.width = frameWidth;
+          canvas.height = frameHeight;
+          if (home) {
+            const scale = Math.min(frameWidth / width, frameHeight / height);
+            const contentWidth = width * scale;
+            const contentHeight = height * scale;
+            const left = (frameWidth - contentWidth) / 2;
+            const top = (frameHeight - contentHeight) / 2;
+            drawing.fillStyle = '#0b1322';
+            drawing.fillRect(0, 0, frameWidth, frameHeight);
+            drawing.drawImage(video, left, top, contentWidth, contentHeight);
+            box = { left: left / frameWidth, top: top / frameHeight,
+              width: contentWidth / frameWidth, height: contentHeight / frameHeight };
+          } else {
+            const scaleX = videoWidth / width;
+            const scaleY = videoHeight / height;
+            drawing.drawImage(video, area.left * scaleX, area.top * scaleY,
+              area.width * scaleX, area.height * scaleY, 0, 0, frameWidth, frameHeight);
+          }
+          image = canvas.toDataURL('image/jpeg', .65);
+          if (image.length <= MAX_IMAGE_LENGTH) break;
+        }
+        if (image.length > MAX_IMAGE_LENGTH) image = canvas.toDataURL('image/jpeg', .42);
+        if (image.length > MAX_IMAGE_LENGTH) return;
+        if (image === active.lastImage && performance.now() - active.lastSent < 1_500) return;
+        const id = ++active.frameId;
+        active.frames.set(id, { layout, box, width, height, time: performance.now() });
+        if (active.frames.size > 12) active.frames.delete(active.frames.keys().next().value);
+        await output.send({ kind: 'frame', id, stream: active.id, image });
+        active.lastImage = image;
+        active.lastSent = performance.now();
+        if (capture === active) {
+          shareStatus.textContent = `分享中 · 影格 ${canvas.width} × ${canvas.height} · ${home ? 'Google Home' : tabLabel}`;
+        }
+      } catch (error) {
+        if (capture === active) stopCapture(`畫面傳送失敗：${error?.code || error?.message || error}`);
+      } finally {
+        active.sending = false;
+      }
+    }
+
+    captureButton.addEventListener('click', async () => {
+      pendingCapture = true;
+      updateButtons();
+      const destination = output;
+      const mode = source;
+      const handle = mode === 'home' ? homeKey : key;
+      let track;
+      try {
+        const stream = await navigator.mediaDevices.getDisplayMedia({
+          video: { displaySurface: 'browser' }, audio: false, selfBrowserSurface: 'exclude', surfaceSwitching: 'exclude'
+        });
+        [track] = stream.getVideoTracks();
+        if (!track || track.getCaptureHandle()?.handle !== handle || output !== destination || source !== mode) {
+          throw new Error(dashboard ? `請選擇「${tabLabel}」。` : '請選擇第 1 步連接的 Chrome 分頁。');
+        }
+        capture = { track, mode, handle, id: crypto.randomUUID(), frames: new Map(), frameId: 0, lastSent: 0, sending: false };
+        byId('ack').textContent = '等待觸控確認';
+        video.srcObject = stream;
+        track.addEventListener('ended', () => {
+          if (capture?.track === track) stopCapture('Chrome 已結束分頁分享。');
+        });
+        if (mode === 'home') await homeRequest('start');
+        if (capture?.track !== track) return;
+        await video.play();
+        if (capture?.track !== track) return;
+        interval = setInterval(sendFrame, FRAME_INTERVAL_MS);
+        sendFrame();
+      } catch (error) {
+        track?.stop();
+        stopCapture(error.name === 'NotAllowedError' ? '已取消 Chrome 分頁分享。' : error.message);
+      } finally {
+        pendingCapture = false;
+        updateButtons();
+      }
+    });
+
+    stopButton.addEventListener('click', () => stopCapture('已停止分享。'));
+    window.addEventListener('pagehide', () => {
+      stopCapture('已停止分享。');
+      releaseHome();
+    });
+    updateButtons();
+  })();
+  </script>
+  <script src="https://www.gstatic.com/cv/js/sender/v1/cast_sender.js?loadCastFramework=1"></script>
+</body>
+</html>

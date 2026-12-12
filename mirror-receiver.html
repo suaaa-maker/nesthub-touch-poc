@@ -3,45 +3,47 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Nest Hub 分頁觸控</title>
+  <title>Nest Hub 分頁觸控 v4</title>
   <style>
     :root { font: 20px/1.4 system-ui, sans-serif; color: #edf5ff; background: #0b1322; }
     * { box-sizing: border-box; }
     body { margin: 0; height: 100vh; height: 100dvh; position: relative; overflow: hidden; }
-    header {
-      position: absolute; z-index: 1; inset: 0 0 auto; display: flex; justify-content: space-between;
-      gap: 12px; padding: 10px 18px; background: #152440; pointer-events: none;
+    #status {
+      position: absolute; z-index: 1; inset: 0; display: grid; place-items: center;
+      margin: 0; padding: 20px; text-align: center; color: #b8cbea; pointer-events: none;
     }
-    header[hidden] { display: none; }
-    #status { color: #b8cbea; font-size: .85em; }
-    #stage { position: absolute; inset: 0; overflow: hidden; touch-action: manipulation; }
+    #status[hidden] { display: none; }
+    #stage { position: absolute; inset: 0; overflow: hidden; touch-action: none; }
     #stage img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; pointer-events: none; }
-    touch-controls { pointer-events: none !important; }
+    touch-controls { opacity: 0 !important; pointer-events: none !important; }
   </style>
 </head>
 <body>
-  <header><strong>分頁觸控測試</strong><span id="status">等待 Windows 分享畫面</span></header>
   <main id="stage" aria-label="Chrome 測試分頁"></main>
+  <p id="status" role="status">分頁觸控測試 · 等待 Windows 分享畫面</p>
   <script>
   (() => {
     'use strict';
     const CHANNEL = 'urn:x-cast:com.example.nesthub.desktopmirror';
     const MAX_IMAGE_LENGTH = 36_000;
+    const SWIPE_THRESHOLD = 12;
     const stage = document.querySelector('#stage');
-    const header = document.querySelector('header');
     const status = document.querySelector('#status');
     let owner = null;
     let visibleFrame = null;
     let pendingImage = null;
     let expiry;
-    let sendTap;
+    let sendToSender;
+    let gesture = null;
+    let suppressClickUntil = 0;
 
     function clearFrame() {
       clearTimeout(expiry);
       pendingImage = visibleFrame = owner = null;
+      if (gesture) cancelGesture();
       stage.replaceChildren();
-      header.hidden = false;
-      status.textContent = '等待 Windows 分享畫面';
+      status.hidden = false;
+      status.textContent = '分頁觸控測試 · 等待 Windows 分享畫面';
     }
 
     function acceptMessage(sender, data) {
@@ -61,43 +63,100 @@
         if (pendingImage !== image) return;
         visibleFrame = { id: data.id, stream: data.stream, image };
         stage.replaceChildren(image);
-        header.hidden = true;
+        status.hidden = true;
       };
       image.src = data.image;
     }
 
-    stage.addEventListener('click', event => {
-      if (!event.isTrusted || !visibleFrame || !sendTap) return;
-      const { id, stream, image } = visibleFrame;
+    function pointOnImage(event, frame) {
+      const { image } = frame;
       const rect = stage.getBoundingClientRect();
       const scale = Math.min(rect.width / image.naturalWidth, rect.height / image.naturalHeight);
       const width = image.naturalWidth * scale;
       const height = image.naturalHeight * scale;
       const x = (event.clientX - rect.left - (rect.width - width) / 2) / width;
       const y = (event.clientY - rect.top - (rect.height - height) / 2) / height;
-      if (x >= 0 && x < 1 && y >= 0 && y < 1) {
-        try { sendTap(owner, { kind: 'tap', id, stream, x, y }); }
-        catch (error) { console.warn('Touch returned to a closed session:', error); }
+      if (x >= 0 && x < 1 && y >= 0 && y < 1) return { x, y, width, height };
+      return null;
+    }
+
+    function sendInput(frame, payload) {
+      try { sendToSender(owner, { ...payload, id: frame.id, stream: frame.stream }); }
+      catch (error) { console.warn('Touch returned to a closed session:', error); }
+    }
+
+    function cancelGesture() {
+      gesture = null;
+      suppressClickUntil = performance.now() + 750;
+    }
+
+    stage.addEventListener('pointerdown', event => {
+      if (!event.isTrusted || !event.isPrimary || event.button !== 0 || !visibleFrame || !sendToSender) return;
+      suppressClickUntil = 0;
+      const point = pointOnImage(event, visibleFrame);
+      if (!point) return;
+      gesture = {
+        pointerId: event.pointerId, frame: visibleFrame, point, moved: false,
+        startX: event.clientX, startY: event.clientY
+      };
+      stage.setPointerCapture(event.pointerId);
+    });
+
+    stage.addEventListener('pointermove', event => {
+      if (!event.isTrusted || gesture?.pointerId !== event.pointerId) return;
+      if (Math.hypot(event.clientX - gesture.startX, event.clientY - gesture.startY) >= SWIPE_THRESHOLD) {
+        gesture.moved = true;
       }
+    });
+
+    stage.addEventListener('pointerup', event => {
+      if (!event.isTrusted || gesture?.pointerId !== event.pointerId) return;
+      const { frame, point, startX, startY, moved } = gesture;
+      gesture = null;
+      const dx = startX - event.clientX;
+      const dy = startY - event.clientY;
+      const distance = Math.hypot(dx, dy);
+      if (!moved && distance < SWIPE_THRESHOLD) return;
+      suppressClickUntil = performance.now() + 750;
+      if (distance < SWIPE_THRESHOLD || visibleFrame?.stream !== frame.stream) return;
+      const horizontal = Math.abs(dx) > Math.abs(dy);
+      sendInput(frame, {
+        kind: 'scroll', x: point.x, y: point.y,
+        deltaX: horizontal ? dx / point.width : 0,
+        deltaY: horizontal ? 0 : dy / point.height
+      });
+    });
+
+    for (const type of ['pointercancel', 'lostpointercapture']) {
+      stage.addEventListener(type, event => {
+        if (event.isTrusted && gesture?.pointerId === event.pointerId) cancelGesture();
+      });
+    }
+
+    stage.addEventListener('click', event => {
+      if (!event.isTrusted || !visibleFrame || !sendToSender || performance.now() < suppressClickUntil) return;
+      const point = pointOnImage(event, visibleFrame);
+      if (point) sendInput(visibleFrame, { kind: 'tap', x: point.x, y: point.y });
     });
 
     const key = new URLSearchParams(location.search).get('preview');
     if (key && /^[\da-f-]{36}$/i.test(key) && location.hostname === '127.0.0.1') {
       const preview = new BroadcastChannel(`desk-preview-${key}`);
       preview.onmessage = ({ data }) => acceptMessage('preview', data);
-      sendTap = (_, data) => preview.postMessage(data);
+      sendToSender = (_, data) => preview.postMessage(data);
       preview.postMessage({ kind: 'preview-ready' });
       return;
     }
 
-    function makeOverlayTransparent() {
+    function hideMediaOverlay() {
       for (const overlay of document.querySelectorAll('touch-controls')) {
+        overlay.style.setProperty('opacity', '0', 'important');
         overlay.style.setProperty('pointer-events', 'none', 'important');
       }
     }
 
     // Keep the tested non-media CAF overlay workaround even when CAF inserts it late.
-    new MutationObserver(makeOverlayTransparent).observe(document.body, { childList: true, subtree: true });
+    new MutationObserver(hideMediaOverlay).observe(document.body, { childList: true, subtree: true });
     const sdk = document.createElement('script');
     sdk.src = 'https://www.gstatic.com/cast/sdk/libs/caf_receiver/v3/cast_receiver_framework.js';
     sdk.onerror = () => { status.textContent = 'Cast Receiver SDK 載入失敗'; };
@@ -110,15 +169,16 @@
         const framework = cast.framework;
         const context = framework.CastReceiverContext.getInstance();
         const events = framework.system.EventType;
-        sendTap = (sender, data) => context.sendCustomMessage(CHANNEL, sender, data);
+        sendToSender = (sender, data) => context.sendCustomMessage(CHANNEL, sender, data);
         context.addCustomMessageListener(CHANNEL, event => acceptMessage(event.senderId, event.data));
-        context.addEventListener(events.READY, makeOverlayTransparent);
+        context.addEventListener(events.READY, hideMediaOverlay);
         context.addEventListener(events.SENDER_DISCONNECTED, event => {
           if (event.senderId === owner) clearFrame();
         });
         context.start({
           skipPlayersLoad: true,
           disableIdleTimeout: true,
+          versionCode: 4,
           uiConfig: { touchScreenOptimizedApp: true },
           customNamespaces: { [CHANNEL]: framework.system.MessageType.JSON }
         });
