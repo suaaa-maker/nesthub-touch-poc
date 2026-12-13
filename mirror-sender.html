@@ -47,16 +47,23 @@
     </div>
     <p id="share-status" role="status">在 Chrome 分享視窗選擇第 1 步連接的分頁。</p>
     <p id="ack" role="status">等待觸控確認</p>
+    <details id="resolution-diagnostics" hidden>
+      <summary>投放解析度診斷</summary>
+      <p id="hd-probe">尚未選擇顯示位置。</p>
+      <p id="capture-size">尚未擷取畫面。</p>
+    </details>
   </section>
   <script>
   (() => {
     'use strict';
     const CHANNEL = 'urn:x-cast:com.example.nesthub.desktopmirror';
-    const MAX_IMAGE_LENGTH = 36_000;
-    const CHUNK_SIZE = 48_000;
-    const MAX_HD_IMAGE_LENGTH = CHUNK_SIZE * 8;
+    // Chrome's Cast Sender checks the 32,768-character serialized message, including its envelope.
+    const CHUNK_SIZE = 30_000;
+    const MAX_CHUNKS = 12;
     const FRAME_INTERVAL_MS = 500;
-    const FRAME_SIZES = [[1024, 600], [768, 450], [640, 375], [512, 300], [384, 225]];
+    const PANEL_WIDTH = 1024;
+    const PANEL_HEIGHT = 600;
+    const FRAME_SIZES = [[PANEL_WIDTH, PANEL_HEIGHT], [768, 450], [640, 375], [512, 300], [384, 225]];
     const HOME_BRIDGE = 'nesthub-home-v1';
     const byId = id => document.getElementById(id);
     const demoStatus = byId('demo-status');
@@ -74,6 +81,7 @@
       document.title = byId('heading').textContent = 'Nest Hub 家庭面板 · Chromecast 中繼';
       byId('home').hidden = true;
       byId('dashboard-settings').hidden = false;
+      byId('resolution-diagnostics').hidden = false;
       byId('demo').textContent = '開啟家庭面板分頁';
       demoStatus.textContent = '面板使用 1024 × 600 固定排版。';
       displayStatus.textContent = '使用先前能投放 Windows 分頁的鏡像 App ID。';
@@ -99,6 +107,7 @@
     let pairingHome = false;
     let output;
     let session;
+    let recovery;
     let castContext;
     let configuredId;
     let capture;
@@ -222,27 +231,43 @@
       const now = performance.now();
       if (!dashboard || destination.hd || now - (destination.lastProbe ?? -Infinity) < 1_500) return;
       destination.lastProbe = now;
-      destination.send({ kind: 'hello', frameChunks: 1 }).catch(() => {});
+      byId('hd-probe').textContent = '正在傳送高畫質探測…';
+      destination.send({ kind: 'hello', frameChunks: 1 }).then(() => {
+        if (output === destination && !destination.hd && destination.lastProbe === now) {
+          byId('hd-probe').textContent = '高畫質探測已送出，尚未收到接收端回覆。';
+        }
+      }).catch(error => {
+        if (output === destination && !destination.hd && destination.lastProbe === now) {
+          const code = error?.code || error?.message || '未知錯誤';
+          byId('hd-probe').textContent = `高畫質探測傳送失敗 (${code})`;
+        }
+      });
     }
 
     function receiveOutputMessage(type, data) {
       if (output?.type !== type) return;
       if (dashboard && data?.kind === 'capabilities' && data.frameChunks === 1) {
         output.hd = true;
+        output.chunkCount = data.chunkSize === CHUNK_SIZE ? MAX_CHUNKS : 1;
+        byId('hd-probe').textContent = output.chunkCount > 1
+          ? '接收端已回覆支援高畫質與小分段。'
+          : '接收端已回覆支援高畫質，使用單則壓縮影格。';
         return;
       }
       receiveInput(type, data);
     }
 
-    function stopCapture(reason) {
+    function stopCapture(reason, keepDiagnostics = false) {
       const previous = capture;
       capture = null;
       clearInterval(interval);
       video.pause();
       video.srcObject = null;
       previous?.track.stop();
+      if (recovery) cancelRecovery();
       if (previous?.mode === 'home') releaseHome();
       if (previous && output) output.send({ kind: 'stop' }).catch(() => {});
+      if (!keepDiagnostics) byId('capture-size').textContent = '尚未擷取畫面。';
       shareStatus.textContent = reason;
       updateButtons();
     }
@@ -250,14 +275,100 @@
     function attachSession() {
       const current = castContext.getCurrentSession();
       if (!current || (current === session && output?.type === 'cast')) return;
+      const name = current.getCastDevice()?.friendlyName || '';
+      if (recovery && recovery.name === name) return;
       if (capture) stopCapture('顯示位置已變更，請重新分享分頁。');
       if (session) session.removeMessageListener(CHANNEL, onCastMessage);
       session = current;
       session.addMessageListener(CHANNEL, onCastMessage);
-      output = { type: 'cast', send: message => current.sendMessage(CHANNEL, message) };
-      displayStatus.textContent = `已連線：${session.getCastDevice()?.friendlyName || 'Nest Hub'}`;
+      output = { type: 'cast', name, send: message => current.sendMessage(CHANNEL, message) };
+      displayStatus.textContent = `已連線：${name || 'Nest Hub'}`;
       requestHdSupport(output);
       updateButtons();
+    }
+
+    async function recoveryRequest(run, action, details = {}) {
+      const response = await fetch('/api/cast-recovery', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action, key: run.key, ...details }),
+        signal: AbortSignal.timeout(5_000), keepalive: action === 'cancel'
+      });
+      if (!response.ok) throw Object.assign(new Error(`自動重連服務回應 HTTP ${response.status}`), { status: response.status });
+      return response.json();
+    }
+
+    function cancelRecovery() {
+      const run = recovery;
+      if (!run) return;
+      recovery = null;
+      clearTimeout(run.poll);
+      if (output?.type === 'recovery') output = null;
+      displayStatus.textContent = '已停止等待自動重連。';
+      recoveryRequest(run, 'cancel').catch(() => {});
+    }
+
+    function waitForCast(run) {
+      if (run.waiting) return;
+      run.waiting = true;
+      output = null;
+      capture.frames.clear();
+      capture.lastImage = null;
+      displayStatus.textContent = 'Cast 已中斷，等待同一台 Hub 可用。';
+      shareStatus.textContent = '保留 Chrome 分頁分享，等待自動重連。';
+    }
+
+    function watchCast(name, disconnected = false) {
+      if (recovery) {
+        if (disconnected) waitForCast(recovery);
+        return;
+      }
+      const run = { key: crypto.randomUUID(), name, sessionId: session?.getSessionId?.() || null,
+        initialized: false, waiting: false };
+      recovery = run;
+      if (disconnected) waitForCast(run);
+      const states = {
+        finding: '正在找回同一台 Nest Hub。', idle: 'Hub 已閒置，準備恢復家庭面板。',
+        renewing: '正在更新面板投放工作階段。',
+        busy: 'Hub 正在播放其他內容，等待閒置。', ambiguous: '找到同名裝置，請重新連線。',
+        missing: 'Windows 的 Cast 自動重連元件未安裝。'
+      };
+      const poll = async () => {
+        try {
+          const { state, relaunched, renewScheduled, events } = await recoveryRequest(run, run.initialized ? 'status' : 'connect',
+            run.initialized ? {} : { name, appId: configuredId, sessionId: run.sessionId });
+          if (recovery !== run) return;
+          run.initialized = true;
+          if (state === 'ambiguous' || state === 'missing') {
+            cancelRecovery();
+            displayStatus.textContent = states[state];
+            return;
+          }
+          if (output?.type === 'cast' && (state === 'idle' || state === 'renewing' || state === 'busy' || relaunched)) waitForCast(run);
+          if (state === 'connected') {
+            if (output?.type === 'cast' && renewScheduled) displayStatus.textContent = `已連線：${name} · 已啟用定時續播`;
+            if (run.waiting && !output) {
+              output = { type: 'recovery', name, send: message => recoveryRequest(run, 'send', { message }) };
+              displayStatus.textContent = `已自動重連：${name}`;
+              requestHdSupport(output);
+            }
+            for (const event of events) receiveOutputMessage('recovery', event);
+          } else if (run.waiting) {
+            if (output?.type === 'recovery') {
+              capture.frames.clear();
+              capture.lastImage = null;
+            }
+            output = null;
+            displayStatus.textContent = states[state];
+            shareStatus.textContent = '保留 Chrome 分頁分享，等待自動重連。';
+          }
+        } catch (error) {
+          if (recovery !== run) return;
+          if (error.status === 410) run.initialized = false;
+          if (run.waiting) displayStatus.textContent = `${error.message}，等待重試。`;
+        }
+        if (recovery === run) run.poll = setTimeout(poll, output?.type === 'recovery' && output.hd ? 500 : 1500);
+      };
+      poll();
     }
 
     function onCastMessage(namespace, raw) {
@@ -303,6 +414,7 @@
     byId('preview').addEventListener('click', () => {
       if (capture) stopCapture('顯示位置已變更，請重新分享分頁。');
       output = null;
+      byId('hd-probe').textContent = '等待本機 Hub 預覽連線。';
       updateButtons();
       const previewWindow = window.open(`mirror-receiver.html?preview=${key}`, 'nest-hub-mirror-preview');
       if (!previewWindow) displayStatus.textContent = '請允許這個本機頁面開啟新分頁。';
@@ -342,25 +454,33 @@
       castContext.addEventListener(framework.CastContextEventType.SESSION_STATE_CHANGED, event => {
         if ([framework.SessionState.SESSION_STARTED, framework.SessionState.SESSION_RESUMED].includes(event.sessionState)) attachSession();
         if (event.sessionState !== framework.SessionState.SESSION_ENDED) return;
+        const name = output?.type === 'cast' ? output.name : '';
         session?.removeMessageListener(CHANNEL, onCastMessage);
         session = null;
         if (output?.type === 'cast') {
+          if (dashboard && capture && name && configuredId === '08EA6C71') {
+            watchCast(name, true);
+            return;
+          }
           stopCapture('Cast 已中斷。');
           output = null;
           displayStatus.textContent = 'Nest Hub 已離線';
+          byId('hd-probe').textContent = 'Cast 連線已中斷。';
           updateButtons();
         }
       });
       castButton.disabled = false;
     };
 
-    function encodeHdImage() {
+    function encodeHdImage(chunkCount) {
+      const limit = CHUNK_SIZE * chunkCount;
       // Preserve the dashboard's text and line art losslessly when it fits.
       const png = canvas.toDataURL('image/png');
-      if (png.length <= MAX_HD_IMAGE_LENGTH) return png;
-      for (const quality of [.94, .86, .74]) {
+      if (png.length <= limit) return png;
+      const qualities = chunkCount === 1 ? [.7, .5, .35, .25, .15, .08] : [.94, .86, .74, .6];
+      for (const quality of qualities) {
         const jpeg = canvas.toDataURL('image/jpeg', quality);
-        if (jpeg.length <= MAX_HD_IMAGE_LENGTH) return jpeg;
+        if (jpeg.length <= limit) return jpeg;
       }
       return null;
     }
@@ -375,7 +495,7 @@
       for (let index = 0; index < total; index++) {
         if (capture !== active || output !== destination) return;
         await destination.send({ kind: 'frame-chunk', stream, id, index, total,
-          data: image.slice(index * CHUNK_SIZE, (index + 1) * CHUNK_SIZE) });
+          nativePanel: dashboard, data: image.slice(index * CHUNK_SIZE, (index + 1) * CHUNK_SIZE) });
       }
     }
 
@@ -391,12 +511,45 @@
         const geometry = home ? await homeRequest('viewport') : demoLayout;
         if (!geometry || capture !== active || output !== destination) return;
         requestHdSupport(destination);
-        const hd = dashboard && destination.hd;
         const { videoWidth, videoHeight } = video;
         const { width, height, layout, area } = geometry;
         if (Math.abs(videoWidth / videoHeight - width / height) > .03 * (width / height)) return;
+        const videoScaleX = videoWidth / width;
+        const videoScaleY = videoHeight / height;
+        const sourceWidth = area?.width * videoScaleX;
+        const sourceHeight = area?.height * videoScaleY;
+        const sourceSize = dashboard &&
+          `分頁擷取 ${videoWidth} × ${videoHeight} · 面板區域 ` +
+          `${Math.round(sourceWidth)} × ${Math.round(sourceHeight)}`;
+        const hd = dashboard;
         let box, image;
-        for (const [frameWidth, frameHeight] of hd ? FRAME_SIZES.slice(0, 1) : FRAME_SIZES) {
+        if (dashboard) {
+          if (!destination.hd) {
+            shareStatus.textContent = '等待接收端確認 1024 × 600 投放。';
+            return;
+          }
+          const left = Math.round(area.left * videoScaleX);
+          const top = Math.round(area.top * videoScaleY);
+          if (Math.abs(sourceWidth - PANEL_WIDTH) >= 1 || Math.abs(sourceHeight - PANEL_HEIGHT) >= 1 ||
+              left < 0 || top < 0 || left + PANEL_WIDTH > videoWidth || top + PANEL_HEIGHT > videoHeight) {
+            shareStatus.textContent = '來源尚未完整擷取 1024 × 600，請最大化面板分頁。';
+            byId('capture-size').textContent = sourceSize;
+            if (active.lastImage) {
+              active.lastImage = null;
+              active.frames.clear();
+              await destination.send({ kind: 'stop' });
+            }
+            return;
+          }
+          canvas.width = PANEL_WIDTH;
+          canvas.height = PANEL_HEIGHT;
+          drawing.drawImage(video, left, top, PANEL_WIDTH, PANEL_HEIGHT, 0, 0, PANEL_WIDTH, PANEL_HEIGHT);
+          image = encodeHdImage(destination.chunkCount);
+          if (!image) {
+            shareStatus.textContent = '1024 × 600 影格超出接收端的傳送上限。';
+            return;
+          }
+        } else for (const [frameWidth, frameHeight] of FRAME_SIZES) {
           canvas.width = frameWidth;
           canvas.height = frameHeight;
           if (home) {
@@ -411,21 +564,26 @@
             box = { left: left / frameWidth, top: top / frameHeight,
               width: contentWidth / frameWidth, height: contentHeight / frameHeight };
           } else {
-            const scaleX = videoWidth / width;
-            const scaleY = videoHeight / height;
-            drawing.drawImage(video, area.left * scaleX, area.top * scaleY,
-              area.width * scaleX, area.height * scaleY, 0, 0, frameWidth, frameHeight);
+            const sourceLeft = area.left * videoScaleX;
+            const sourceTop = area.top * videoScaleY;
+            const oneToOne = Math.abs(sourceWidth - frameWidth) < .01 && Math.abs(sourceHeight - frameHeight) < .01;
+            drawing.drawImage(video, oneToOne ? Math.round(sourceLeft) : sourceLeft,
+              oneToOne ? Math.round(sourceTop) : sourceTop,
+              oneToOne ? frameWidth : sourceWidth, oneToOne ? frameHeight : sourceHeight,
+              0, 0, frameWidth, frameHeight);
           }
-          image = hd ? encodeHdImage() : canvas.toDataURL('image/jpeg', .65);
-          if (hd || image.length <= MAX_IMAGE_LENGTH) break;
+          image = canvas.toDataURL('image/jpeg', .65);
+          if (image.length <= CHUNK_SIZE) break;
         }
-        if (!hd && image.length > MAX_IMAGE_LENGTH) image = canvas.toDataURL('image/jpeg', .42);
-        if (!image || (!hd && image.length > MAX_IMAGE_LENGTH)) return;
+        if (!hd && image.length > CHUNK_SIZE) image = canvas.toDataURL('image/jpeg', .42);
+        if (!image || (!hd && image.length > CHUNK_SIZE)) return;
         if (image === active.lastImage && hd === active.lastHd && layout === active.lastLayout &&
             performance.now() - active.lastSent < 1_500) return;
         const id = ++active.frameId;
         active.frames.set(id, { layout, box, width, height, time: performance.now() });
         if (active.frames.size > 12) active.frames.delete(active.frames.keys().next().value);
+        const frameSize = `${canvas.width} × ${canvas.height}`;
+        if (dashboard) byId('capture-size').textContent = `${sourceSize} · 嘗試傳送 ${frameSize}`;
         await transmitImage(destination, active, id, image, hd);
         const sent = active.frames.get(id);
         if (sent) sent.time = performance.now();
@@ -434,13 +592,27 @@
         active.lastLayout = layout;
         active.lastSent = performance.now();
         if (capture === active) {
-          const mode = dashboard ? (hd ? '高畫質' : '相容模式') : home ? 'Google Home' : tabLabel;
-          const sourceSmall = hd && (area.width * videoWidth / width < 1023 || area.height * videoHeight / height < 599);
-          shareStatus.textContent = `分享中 · ${mode} ${canvas.width} × ${canvas.height}` +
-            (sourceSmall ? ' · 來源畫面偏小，請最大化 Chrome' : '');
+          const mode = dashboard
+            ? (destination.chunkCount > 1 ? '高畫質' : '原尺寸壓縮')
+            : home ? 'Google Home' : tabLabel;
+          shareStatus.textContent = `分享中 · ${mode} ${frameSize}`;
+          if (dashboard) {
+            const format = image.startsWith('data:image/png;') ? 'PNG' : 'JPEG';
+            byId('capture-size').textContent = `${sourceSize} · 已送出影格 ${frameSize}（${format}）`;
+          }
         }
       } catch (error) {
-        if (capture === active) stopCapture(`畫面傳送失敗：${error?.code || error?.message || error}`);
+        if (capture === active && output === destination && destination.type === 'recovery') {
+          output = null;
+          active.frames.clear();
+          active.lastImage = null;
+        } else if (capture === active && output === destination && dashboard && destination.type === 'cast' &&
+            destination.name && configuredId === '08EA6C71' &&
+            (!castContext.getCurrentSession() || ['session_error', 'channel_error', 'receiver_unavailable'].includes(error.code))) {
+          watchCast(destination.name, true);
+        } else if (capture === active && output === destination) {
+          stopCapture(`畫面傳送失敗：${error?.code || error?.message || error}`, true);
+        }
       } finally {
         active.sending = false;
       }
@@ -454,9 +626,14 @@
       const handle = mode === 'home' ? homeKey : key;
       let track;
       try {
+        const videoOptions = { displaySurface: 'browser' };
+        if (dashboard && demoLayout) {
+          const ratio = demoLayout.pixelRatio || window.devicePixelRatio || 1;
+          videoOptions.width = { ideal: Math.ceil(demoLayout.width * ratio) };
+          videoOptions.height = { ideal: Math.ceil(demoLayout.height * ratio) };
+        }
         const stream = await navigator.mediaDevices.getDisplayMedia({
-          video: dashboard ? { displaySurface: 'browser', width: { ideal: 1920 }, height: { ideal: 1080 } }
-            : { displaySurface: 'browser' },
+          video: videoOptions,
           audio: false, selfBrowserSurface: 'exclude', surfaceSwitching: 'exclude'
         });
         [track] = stream.getVideoTracks();
@@ -473,6 +650,9 @@
         if (capture?.track !== track) return;
         await video.play();
         if (capture?.track !== track) return;
+        if (dashboard && destination.type === 'cast' && destination.name && configuredId === '08EA6C71') {
+          watchCast(destination.name);
+        }
         interval = setInterval(sendFrame, FRAME_INTERVAL_MS);
         sendFrame();
       } catch (error) {
