@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Nest Hub 擃条𧞄鞈芣𦻖�嗥垢 v8</title>
+  <title>Nest Hub 高畫質接收端 v8</title>
   <style>
     :root { font: 20px/1.4 system-ui, sans-serif; color: #edf5ff; background: #0b1322; }
     * { box-sizing: border-box; }
@@ -24,8 +24,8 @@
   </style>
 </head>
 <body>
-  <main id="stage" aria-label="Chrome 皜祈岫���"></main>
-  <p id="status" role="status">���閫豢綉皜祈岫 繚 蝑匧� Windows ��澈�恍𢒰</p>
+  <main id="stage" aria-label="Chrome 測試分頁"></main>
+  <p id="status" role="status">分頁觸控測試 · 等待 Windows 分享畫面</p>
   <p id="resolution" hidden></p>
   <script>
   (() => {
@@ -55,10 +55,10 @@
     function showResolution() {
       if (!debugResolution) return;
       const image = visibleFrame?.image;
-      const frame = image ? `${image.naturalWidth} � ${image.naturalHeight}` : '撠𡁶�敶望聢';
+      const frame = image ? `${image.naturalWidth} × ${image.naturalHeight}` : '尚無影格';
       resolution.hidden = false;
       resolution.textContent =
-        `Receiver v${VERSION} 繚 �航����� ${innerWidth} � ${innerHeight} 繚 敶望聢 ${frame}`;
+        `Receiver v${VERSION} · 可視區域 ${innerWidth} × ${innerHeight} · 影格 ${frame}`;
     }
 
     if (debugResolution) {
@@ -72,7 +72,7 @@
       if (gesture) cancelGesture();
       stage.replaceChildren();
       status.hidden = false;
-      status.textContent = '���閫豢綉皜祈岫 繚 蝑匧� Windows ��澈�恍𢒰';
+      status.textContent = '分頁觸控測試 · 等待 Windows 分享畫面';
       showResolution();
     }
 
@@ -85,7 +85,7 @@
       owner = sender;
       refreshExpiry();
       const image = new Image();
-      image.alt = 'Chrome 皜祈岫����恍𢒰';
+      image.alt = 'Chrome 測試分頁畫面';
       pendingImage = image;
       image.onload = () => {
         if (pendingImage !== image) return;
@@ -228,10 +228,10 @@
     new MutationObserver(hideMediaOverlay).observe(document.body, { childList: true, subtree: true });
     const sdk = document.createElement('script');
     sdk.src = 'https://www.gstatic.com/cast/sdk/libs/caf_receiver/v3/cast_receiver_framework.js';
-    sdk.onerror = () => { status.textContent = 'Cast Receiver SDK 頛匧�憭望�'; };
+    sdk.onerror = () => { status.textContent = 'Cast Receiver SDK 載入失敗'; };
     sdk.onload = () => {
       if (!window.cast?.framework) {
-        status.textContent = 'Cast Receiver SDK 頛匧�憭望�';
+        status.textContent = 'Cast Receiver SDK 載入失敗';
         return;
       }
       try {
@@ -252,7 +252,7 @@
           customNamespaces: { [CHANNEL]: framework.system.MessageType.JSON }
         });
       } catch (error) {
-        status.textContent = 'Cast Receiver �笔�憭望�';
+        status.textContent = 'Cast Receiver 啟動失敗';
         console.error(error);
       }
     };
