@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Nest Hub 高畫質接收端 v6</title>
+  <title>Nest Hub 擃条𧞄鞈芣𦻖�嗥垢 v8</title>
   <style>
     :root { font: 20px/1.4 system-ui, sans-serif; color: #edf5ff; background: #0b1322; }
     * { box-sizing: border-box; }
@@ -15,22 +15,34 @@
     #status[hidden] { display: none; }
     #stage { position: absolute; inset: 0; overflow: hidden; touch-action: none; }
     #stage img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; pointer-events: none; }
+    #resolution {
+      position: absolute; z-index: 2; left: 12px; bottom: 12px;
+      margin: 0; padding: 6px 10px; border-radius: 6px;
+      background: #0b1322; color: #edf5ff; font: 16px/1.4 system-ui, sans-serif; pointer-events: none;
+    }
     touch-controls { opacity: 0 !important; pointer-events: none !important; }
   </style>
 </head>
 <body>
-  <main id="stage" aria-label="Chrome 測試分頁"></main>
-  <p id="status" role="status">分頁觸控測試 · 等待 Windows 分享畫面</p>
+  <main id="stage" aria-label="Chrome 皜祈岫���"></main>
+  <p id="status" role="status">���閫豢綉皜祈岫 繚 蝑匧� Windows ��澈�恍𢒰</p>
+  <p id="resolution" hidden></p>
   <script>
   (() => {
     'use strict';
     const CHANNEL = 'urn:x-cast:com.example.nesthub.desktopmirror';
     const MAX_IMAGE_LENGTH = 36_000;
-    const CHUNK_SIZE = 48_000;
-    const MAX_CHUNKS = 8;
+    const CHUNK_SIZE = 30_000;
+    const MAX_CHUNKS = 12;
+    const LEGACY_CHUNK_SIZE = 48_000;
+    const LEGACY_MAX_CHUNKS = 8;
     const SWIPE_THRESHOLD = 12;
+    const VERSION = 8;
+    const params = new URLSearchParams(location.search);
     const stage = document.querySelector('#stage');
     const status = document.querySelector('#status');
+    const resolution = document.querySelector('#resolution');
+    const debugResolution = params.get('debug') === '1';
     let owner = null;
     let visibleFrame = null;
     let pendingImage = null;
@@ -40,13 +52,28 @@
     let gesture = null;
     let suppressClickUntil = 0;
 
+    function showResolution() {
+      if (!debugResolution) return;
+      const image = visibleFrame?.image;
+      const frame = image ? `${image.naturalWidth} � ${image.naturalHeight}` : '撠𡁶�敶望聢';
+      resolution.hidden = false;
+      resolution.textContent =
+        `Receiver v${VERSION} 繚 �航����� ${innerWidth} � ${innerHeight} 繚 敶望聢 ${frame}`;
+    }
+
+    if (debugResolution) {
+      showResolution();
+      window.addEventListener('resize', showResolution);
+    }
+
     function clearFrame() {
       clearTimeout(expiry);
       pendingImage = visibleFrame = owner = incoming = null;
       if (gesture) cancelGesture();
       stage.replaceChildren();
       status.hidden = false;
-      status.textContent = '分頁觸控測試 · 等待 Windows 分享畫面';
+      status.textContent = '���閫豢綉皜祈岫 繚 蝑匧� Windows ��澈�恍𢒰';
+      showResolution();
     }
 
     function refreshExpiry() {
@@ -58,27 +85,31 @@
       owner = sender;
       refreshExpiry();
       const image = new Image();
-      image.alt = 'Chrome 測試分頁畫面';
+      image.alt = 'Chrome 皜祈岫����恍𢒰';
       pendingImage = image;
       image.onload = () => {
         if (pendingImage !== image) return;
         visibleFrame = { id, stream, image };
         stage.replaceChildren(image);
         status.hidden = true;
+        showResolution();
       };
       image.src = source;
     }
 
     function acceptChunk(sender, { id, stream, index, total, data }) {
       if (!Number.isInteger(index) || !Number.isInteger(total) || total < 1 || total > MAX_CHUNKS ||
-          index < 0 || index >= total || typeof data !== 'string' || !data.length || data.length > CHUNK_SIZE ||
-          (index < total - 1 && data.length !== CHUNK_SIZE)) return;
+          index < 0 || index >= total || typeof data !== 'string' || !data.length ||
+          data.length > LEGACY_CHUNK_SIZE) return;
       if (index === 0) {
         if (!/^data:image\/(png|jpeg);base64,/.test(data)) return;
-        incoming = { sender, id, stream, total, parts: [] };
+        if (total > 1 && data.length !== CHUNK_SIZE &&
+            (data.length !== LEGACY_CHUNK_SIZE || total > LEGACY_MAX_CHUNKS)) return;
+        incoming = { sender, id, stream, total, chunkSize: data.length, parts: [] };
       }
       if (!incoming || incoming.sender !== sender || incoming.id !== id || incoming.stream !== stream ||
-          incoming.total !== total || incoming.parts.length !== index) return;
+          incoming.total !== total || incoming.parts.length !== index ||
+          data.length > incoming.chunkSize || (index < total - 1 && data.length !== incoming.chunkSize)) return;
       incoming.parts.push(data);
       owner = sender;
       refreshExpiry();
@@ -91,7 +122,7 @@
     function acceptMessage(sender, data) {
       if (typeof sender !== 'string' || !sender || !data || (owner && owner !== sender)) return;
       if (data.kind === 'hello' && data.frameChunks === 1) {
-        sendToSender(sender, { kind: 'capabilities', frameChunks: 1 });
+        sendToSender(sender, { kind: 'capabilities', frameChunks: 1, chunkSize: CHUNK_SIZE });
         return;
       }
       if (data.kind === 'stop') return clearFrame();
@@ -177,7 +208,7 @@
       if (point) sendInput(visibleFrame, { kind: 'tap', x: point.x, y: point.y });
     });
 
-    const key = new URLSearchParams(location.search).get('preview');
+    const key = params.get('preview');
     if (key && /^[\da-f-]{36}$/i.test(key) && location.hostname === '127.0.0.1') {
       const preview = new BroadcastChannel(`desk-preview-${key}`);
       preview.onmessage = ({ data }) => acceptMessage('preview', data);
@@ -197,10 +228,10 @@
     new MutationObserver(hideMediaOverlay).observe(document.body, { childList: true, subtree: true });
     const sdk = document.createElement('script');
     sdk.src = 'https://www.gstatic.com/cast/sdk/libs/caf_receiver/v3/cast_receiver_framework.js';
-    sdk.onerror = () => { status.textContent = 'Cast Receiver SDK 載入失敗'; };
+    sdk.onerror = () => { status.textContent = 'Cast Receiver SDK 頛匧�憭望�'; };
     sdk.onload = () => {
       if (!window.cast?.framework) {
-        status.textContent = 'Cast Receiver SDK 載入失敗';
+        status.textContent = 'Cast Receiver SDK 頛匧�憭望�';
         return;
       }
       try {
@@ -216,12 +247,12 @@
         context.start({
           skipPlayersLoad: true,
           disableIdleTimeout: true,
-          versionCode: 6,
+          versionCode: VERSION,
           uiConfig: { touchScreenOptimizedApp: true },
           customNamespaces: { [CHANNEL]: framework.system.MessageType.JSON }
         });
       } catch (error) {
-        status.textContent = 'Cast Receiver 啟動失敗';
+        status.textContent = 'Cast Receiver �笔�憭望�';
         console.error(error);
       }
     };
