@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Nest Hub 高畫質接收端 v8</title>
+  <title>Nest Hub 高畫質接收端 v9</title>
   <style>
     :root { font: 20px/1.4 system-ui, sans-serif; color: #edf5ff; background: #0b1322; }
     * { box-sizing: border-box; }
@@ -13,7 +13,7 @@
       margin: 0; padding: 20px; text-align: center; color: #b8cbea; pointer-events: none;
     }
     #status[hidden] { display: none; }
-    #stage { position: absolute; inset: 0; overflow: hidden; touch-action: none; }
+    #stage { position: absolute; z-index: 0; inset: 0; overflow: hidden; touch-action: none; }
     #stage img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; pointer-events: none; }
     #stage img[data-native-panel] {
       inset: 50% auto auto 50%;
@@ -27,10 +27,15 @@
       background: #0b1322; color: #edf5ff; font: 16px/1.4 system-ui, sans-serif; pointer-events: none;
     }
     touch-controls { opacity: 0 !important; pointer-events: none !important; }
+    #keepalive-player {
+      position: absolute; inset: 0 auto auto 0; width: 1px; height: 1px;
+      opacity: 0 !important; pointer-events: none !important;
+    }
     .benchmark-frame { position: absolute; z-index: 3; inset: 0; width: 100%; height: 100%; border: 0; }
   </style>
 </head>
 <body>
+  <cast-media-player id="keepalive-player" aria-hidden="true" inert></cast-media-player>
   <main id="stage" aria-label="Chrome 測試分頁"></main>
   <p id="status" role="status">分頁觸控測試 · 等待 Windows 分享畫面</p>
   <p id="resolution" hidden></p>
@@ -45,7 +50,10 @@
     const LEGACY_CHUNK_SIZE = 48_000;
     const LEGACY_MAX_CHUNKS = 8;
     const SWIPE_THRESHOLD = 12;
-    const VERSION = 8;
+    const VERSION = 9;
+    const KEEPALIVE_INTERVAL = 9 * 60_000;
+    const KEEPALIVE_RETRY = 30_000;
+    const blankImage = new URL('blank.png?v=9', location.href).href;
     const params = new URLSearchParams(location.search);
     const stage = document.querySelector('#stage');
     const status = document.querySelector('#status');
@@ -60,6 +68,56 @@
     let gesture = null;
     let suppressClickUntil = 0;
     let benchmark = null;
+    let media;
+    let keepalive;
+
+    function reportKeepalive(run) {
+      try {
+        sendToSender(run.sender, {
+          kind: 'media-keepalive', version: VERSION, attempts: run.attempts, successes: run.successes,
+          result: run.result, time: run.time, detail: run.detail,
+          playerState: media.player.getPlayerState(),
+          mediaLoaded: media.player.getMediaInformation()?.contentId === blankImage,
+          visibility: document.visibilityState
+        });
+      } catch (error) { console.debug('Keepalive diagnostics unavailable', error); }
+    }
+
+    async function loadKeepalive(run) {
+      if (keepalive !== run) return;
+      run.attempts++;
+      let delay = KEEPALIVE_INTERVAL;
+      try {
+        const { LoadRequestData, MediaInformation, StreamType } = media.messages;
+        const request = new LoadRequestData();
+        request.media = new MediaInformation();
+        request.media.contentId = blankImage;
+        request.media.contentUrl = blankImage;
+        request.media.contentType = 'image/png';
+        request.media.streamType = StreamType.NONE;
+        request.autoplay = true;
+        await media.player.load(request);
+        run.successes++;
+        run.result = 'ok';
+        run.detail = '';
+      } catch (error) {
+        console.warn('Dashboard media keepalive load failed', error);
+        run.result = 'error';
+        run.detail = String(error?.message || error?.reason || error || 'unknown').slice(0, 120);
+        delay = KEEPALIVE_RETRY;
+      }
+      if (keepalive !== run) return;
+      run.time = Date.now();
+      reportKeepalive(run);
+      run.timer = setTimeout(() => loadKeepalive(run), delay);
+    }
+
+    function stopKeepalive(sender) {
+      if (keepalive?.sender !== sender) return;
+      const run = keepalive;
+      keepalive = null;
+      clearTimeout(run.timer);
+    }
 
     function closeBenchmark(preempted = false) {
       if (!benchmark) return;
@@ -82,6 +140,7 @@
       }
       if (!benchmark) {
         if (data.kind !== 'hello') return;
+        if (keepalive) stopKeepalive(keepalive.sender);
         const frame = document.createElement('iframe');
         frame.className = 'benchmark-frame';
         frame.title = 'Nest Hub PNG／VP9 測試';
@@ -142,10 +201,15 @@
           image.style.setProperty('--native-width', `${1024 / devicePixelRatio}px`);
           image.style.setProperty('--native-height', `${600 / devicePixelRatio}px`);
         }
+        if (keepalive && keepalive.sender !== sender) stopKeepalive(keepalive.sender);
         visibleFrame = { id, stream, image };
         stage.replaceChildren(image);
         status.hidden = true;
         showResolution();
+        const run = keepalive;
+        if (nativePanel && run?.sender === sender && !run.timer && !run.attempts) {
+          run.timer = setTimeout(() => loadKeepalive(run), 1_000);
+        }
       };
       image.src = source;
     }
@@ -177,10 +241,21 @@
       if (typeof sender !== 'string' || !sender || !data || (owner && owner !== sender)) return;
       if (data.kind === 'hello' && data.frameChunks === 1) {
         closeBenchmark(true);
-        sendToSender(sender, { kind: 'capabilities', frameChunks: 1, chunkSize: CHUNK_SIZE });
+        sendToSender(sender, { kind: 'capabilities', frameChunks: 1, chunkSize: CHUNK_SIZE,
+          ...(media && { mediaKeepalive: VERSION }) });
+        if (media && data.mediaKeepalive === true) {
+          if (!keepalive || keepalive.sender !== sender) {
+            if (keepalive) stopKeepalive(keepalive.sender);
+            keepalive = { sender, attempts: 0, successes: 0, result: 'waiting' };
+          }
+          reportKeepalive(keepalive);
+        }
         return;
       }
-      if (data.kind === 'stop') return clearFrame();
+      if (data.kind === 'stop') {
+        stopKeepalive(sender);
+        return clearFrame();
+      }
       if (!Number.isSafeInteger(data.id) || data.id < 1 || typeof data.stream !== 'string' ||
           !data.stream.length || data.stream.length > 80 ||
           (visibleFrame?.stream === data.stream && data.id <= visibleFrame.id)) return;
@@ -293,16 +368,20 @@
         const framework = cast.framework;
         const context = framework.CastReceiverContext.getInstance();
         const events = framework.system.EventType;
+        if (typeof context.getPlayerManager === 'function') {
+          media = { player: context.getPlayerManager(), messages: framework.messages };
+        }
         sendToSender = (sender, data) => context.sendCustomMessage(CHANNEL, sender, data);
         context.addCustomMessageListener(CHANNEL, event => acceptMessage(event.senderId, event.data));
         context.addCustomMessageListener(BENCHMARK_CHANNEL, event => acceptBenchmark(event, context));
         context.addEventListener(events.READY, hideMediaOverlay);
         context.addEventListener(events.SENDER_DISCONNECTED, event => {
+          stopKeepalive(event.senderId);
           if (event.senderId === owner) clearFrame();
           if (event.senderId === benchmark?.sender) closeBenchmark();
         });
         context.start({
-          skipPlayersLoad: true,
+          skipPlayersLoad: false,
           disableIdleTimeout: true,
           versionCode: VERSION,
           uiConfig: { touchScreenOptimizedApp: true },
