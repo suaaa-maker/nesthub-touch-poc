@@ -15,6 +15,12 @@
     #status[hidden] { display: none; }
     #stage { position: absolute; inset: 0; overflow: hidden; touch-action: none; }
     #stage img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; pointer-events: none; }
+    #stage img[data-native-panel] {
+      inset: 50% auto auto 50%;
+      width: min(100%, var(--native-width));
+      height: min(100%, var(--native-height));
+      transform: translate(-50%, -50%);
+    }
     #resolution {
       position: absolute; z-index: 2; left: 12px; bottom: 12px;
       margin: 0; padding: 6px 10px; border-radius: 6px;
@@ -121,7 +127,7 @@
       expiry = setTimeout(clearFrame, 5_500);
     }
 
-    function showFrame(sender, id, stream, source) {
+    function showFrame(sender, id, stream, source, nativePanel = false) {
       closeBenchmark(true);
       owner = sender;
       refreshExpiry();
@@ -130,6 +136,12 @@
       pendingImage = image;
       image.onload = () => {
         if (pendingImage !== image) return;
+        if (nativePanel) {
+          if (image.naturalWidth !== 1024 || image.naturalHeight !== 600) return;
+          image.dataset.nativePanel = '';
+          image.style.setProperty('--native-width', `${1024 / devicePixelRatio}px`);
+          image.style.setProperty('--native-height', `${600 / devicePixelRatio}px`);
+        }
         visibleFrame = { id, stream, image };
         stage.replaceChildren(image);
         status.hidden = true;
@@ -138,7 +150,7 @@
       image.src = source;
     }
 
-    function acceptChunk(sender, { id, stream, index, total, data }) {
+    function acceptChunk(sender, { id, stream, index, total, data, nativePanel }) {
       if (!Number.isInteger(index) || !Number.isInteger(total) || total < 1 || total > MAX_CHUNKS ||
           index < 0 || index >= total || typeof data !== 'string' || !data.length ||
           data.length > LEGACY_CHUNK_SIZE) return;
@@ -146,7 +158,7 @@
         if (!/^data:image\/(png|jpeg);base64,/.test(data)) return;
         if (total > 1 && data.length !== CHUNK_SIZE &&
             (data.length !== LEGACY_CHUNK_SIZE || total > LEGACY_MAX_CHUNKS)) return;
-        incoming = { sender, id, stream, total, chunkSize: data.length, parts: [] };
+        incoming = { sender, id, stream, total, chunkSize: data.length, nativePanel: nativePanel === true, parts: [] };
       }
       if (!incoming || incoming.sender !== sender || incoming.id !== id || incoming.stream !== stream ||
           incoming.total !== total || incoming.parts.length !== index ||
@@ -156,8 +168,9 @@
       refreshExpiry();
       if (incoming.parts.length !== total) return;
       const source = incoming.parts.join('');
+      const native = incoming.nativePanel;
       incoming = null;
-      if (/^data:image\/(png|jpeg);base64,[a-zA-Z0-9+/]+={0,2}$/.test(source)) showFrame(sender, id, stream, source);
+      if (/^data:image\/(png|jpeg);base64,[a-zA-Z0-9+/]+={0,2}$/.test(source)) showFrame(sender, id, stream, source, native);
     }
 
     function acceptMessage(sender, data) {
@@ -181,7 +194,7 @@
 
     function pointOnImage(event, frame) {
       const { image } = frame;
-      const rect = stage.getBoundingClientRect();
+      const rect = image.dataset.nativePanel === '' ? image.getBoundingClientRect() : stage.getBoundingClientRect();
       const scale = Math.min(rect.width / image.naturalWidth, rect.height / image.naturalHeight);
       const width = image.naturalWidth * scale;
       const height = image.naturalHeight * scale;
