@@ -55,7 +55,10 @@
   const params = new URLSearchParams(location.search);
   const local = location.hostname === '127.0.0.1';
   const loopKey = local && /^[0-9a-f-]{36}$/i.test(params.get('loop') || '') ? params.get('loop') : '';
-  const receiver = !local || params.get('role') === 'receiver';
+  const embedded = params.get('role') === 'embedded-receiver' && parent !== window;
+  const sharedReceiver = local && !embedded && params.get('receiver') === 'registered';
+  const receiver = !local || embedded || params.get('role') === 'receiver';
+  const REGISTERED_ID = '08EA6C71';
   const $ = id => document.getElementById(id);
   const codecs = rtp => rtp?.getCapabilities?.('video')?.codecs.filter(codec =>
     codec.mimeType.toLowerCase() === 'video/vp9' &&
@@ -99,6 +102,13 @@
   }
 
   function castTransport(onMessage, onConnected, onDisconnected, onError) {
+    if (embedded) {
+      window.addEventListener('message', event => {
+        if (event.origin !== location.origin || event.source !== parent || event.data?.type !== 'vp9-ab:receive') return;
+        onMessage(message(event.data.payload), 'host');
+      });
+      return async data => parent.postMessage({ type: 'vp9-ab:send', payload: data }, location.origin);
+    }
     if (loopKey) {
       const channel = new BroadcastChannel('vp9-ab-' + loopKey);
       channel.onmessage = ({ data }) => { if (data?.receiver !== receiver) onMessage(data?.message, 'loopback'); };
@@ -145,8 +155,8 @@
     };
     $('connect').addEventListener('click', async () => {
       const id = $('app-id').value.trim().toUpperCase();
-      if (!/^[0-9A-F]{8}$/.test(id) || ['08EA6C71', '08DF98AC'].includes(id)) {
-        return onError(new Error('請使用獨立測試 App ID'));
+      if (sharedReceiver ? id !== REGISTERED_ID : !/^[0-9A-F]{8}$/.test(id) || [REGISTERED_ID, '08DF98AC'].includes(id)) {
+        return onError(new Error(sharedReceiver ? `請使用 App ID ${REGISTERED_ID}` : '請使用獨立測試 App ID'));
       }
       if (configuredId && configuredId !== id) return onError(new Error('切換 App ID 前請重新整理測試頁'));
       try {
@@ -210,6 +220,11 @@
 
   function startSender() {
     $('sender').hidden = false;
+    if (sharedReceiver) {
+      $('app-id').value = REGISTERED_ID;
+      $('app-id').readOnly = true;
+      $('connect').textContent = '使用已登記的 Receiver 連線';
+    }
     const paint = testSource();
     let run = 0, mode, peer, track, interval, remoteVp9 = false, marker = false;
     let hello, measuring = false;
@@ -291,6 +306,14 @@
     }
     const send = castTransport((data) => {
       if (!data) return;
+      if (data.kind === 'busy') return note('原投放正在分享。停止分享後，測試頁會自動重試。');
+      if (data.kind === 'preempted') {
+        stop();
+        clearInterval(hello);
+        run++;
+        $('png').disabled = $('vp9').disabled = $('probe').disabled = true;
+        return note('已交回原投放。重新整理本頁可再啟動測試。');
+      }
       if (data.kind === 'capabilities') {
         clearInterval(hello);
         remoteVp9 = data.vp9 === true;
