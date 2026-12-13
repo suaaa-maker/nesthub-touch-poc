@@ -1,0 +1,539 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Nest Hub PNG／VP9 測試</title>
+<style>
+  :root { color-scheme: dark; font: 16px/1.5 system-ui, sans-serif; background: #101722; color: #eef4ff; }
+  body { margin: 0; }
+  [hidden] { display: none !important; }
+  #sender { max-width: 1060px; margin: 20px auto; padding: 0 16px; }
+  h1 { font-size: 24px; margin: 0 0 12px; }
+  .buttons { display: flex; flex-wrap: wrap; gap: 8px; }
+  button, input { font: inherit; border: 1px solid #6883a3; border-radius: 6px; padding: 6px 10px; }
+  button { cursor: pointer; } button:disabled { cursor: default; opacity: .5; }
+  #app-id { width: 10ch; }
+  #source { display: block; width: min(100%, 1024px); height: auto; }
+  #report { white-space: pre-line; font-variant-numeric: tabular-nums; }
+  #receiver { position: fixed; inset: 0; background: #000; touch-action: none; }
+  #surface, #video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; pointer-events: none; }
+  #receiver-note { position: absolute; bottom: 0; left: 0; padding: 4px 12px; font-size: 16px; background: #101722; pointer-events: none; }
+  touch-controls { opacity: 0 !important; pointer-events: none !important; }
+</style>
+</head>
+<body>
+<main id="sender" hidden>
+  <h1>Nest Hub PNG／VP9 測試</h1>
+  <div class="buttons">
+    <input id="app-id" aria-label="測試用 App ID" placeholder="測試 App ID" maxlength="8">
+    <button id="connect" disabled>連接測試用 Receiver</button>
+    <button id="png" disabled>PNG · 2 fps</button>
+    <button id="vp9" disabled>VP9 · 20 fps</button>
+    <button id="probe" disabled>量測 8 次回饋時間</button>
+  </div>
+  <p id="status" role="status">準備連線…</p>
+  <p id="report" aria-live="polite"></p>
+  <canvas id="source" width="1024" height="600" aria-label="1024 × 600 測試來源"></canvas>
+</main>
+<main id="receiver" hidden aria-label="接收端測試畫面，點擊可量測回饋時間">
+  <canvas id="surface" width="1024" height="600" hidden></canvas>
+  <video id="video" muted autoplay playsinline hidden></video>
+  <div id="receiver-note" role="status">等待測試用 Sender…</div>
+</main>
+<script>
+(() => {
+  'use strict';
+  const WIDTH = 1024;
+  const HEIGHT = 600;
+  const STATIC_HEIGHT = 540;
+  const MARKER_X = 963;
+  const MARKER_Y = 563;
+  const CHUNK_SIZE = 30_000;
+  const MAX_CHUNKS = 12;
+  const CHANNEL = 'urn:x-cast:com.example.nesthub.vp9ab';
+  const params = new URLSearchParams(location.search);
+  const local = location.hostname === '127.0.0.1';
+  const loopKey = local && /^[0-9a-f-]{36}$/i.test(params.get('loop') || '') ? params.get('loop') : '';
+  const receiver = !local || params.get('role') === 'receiver';
+  const $ = id => document.getElementById(id);
+  const codecs = rtp => rtp?.getCapabilities?.('video')?.codecs.filter(codec =>
+    codec.mimeType.toLowerCase() === 'video/vp9' &&
+    (!codec.sdpFmtpLine || /(?:^|;)\s*profile-id=0(?:;|$)/.test(codec.sdpFmtpLine))) || [];
+  const canReceive = typeof RTCPeerConnection === 'function' && codecs(window.RTCRtpReceiver).length > 0;
+  const canSend = typeof RTCPeerConnection === 'function' && codecs(window.RTCRtpSender).length > 0;
+  const video = $('video');
+  function message(raw) {
+    try { return typeof raw === 'string' ? JSON.parse(raw) : raw; }
+    catch { return null; }
+  }
+
+  function script(url, onload, onerror) {
+    const element = document.createElement('script');
+    element.src = url;
+    element.onload = onload;
+    element.onerror = onerror;
+    document.head.appendChild(element);
+  }
+
+  async function gather(peer, description) {
+    await peer.setLocalDescription(description);
+    if (peer.iceGatheringState === 'complete') return peer.localDescription.toJSON();
+    return new Promise((resolve, reject) => {
+      const finish = () => {
+        clearTimeout(timer);
+        peer.removeEventListener('icegatheringstatechange', check);
+      };
+      const check = () => {
+        if (peer.iceGatheringState !== 'complete') return;
+        finish();
+        resolve(peer.localDescription.toJSON());
+      };
+      const timer = setTimeout(() => {
+        finish();
+        reject(new Error('等待區網 ICE 候選逾時'));
+      }, 5000);
+      peer.addEventListener('icegatheringstatechange', check);
+      check();
+    });
+  }
+
+  function castTransport(onMessage, onConnected, onDisconnected, onError) {
+    if (loopKey) {
+      const channel = new BroadcastChannel('vp9-ab-' + loopKey);
+      channel.onmessage = ({ data }) => { if (data?.receiver !== receiver) onMessage(data?.message, 'loopback'); };
+      onConnected();
+      return async data => channel.postMessage({ receiver, message: data });
+    }
+    if (receiver) {
+      let context;
+      script('https://www.gstatic.com/cast/sdk/libs/caf_receiver/v3/cast_receiver_framework.js', () => {
+        try {
+          const framework = cast.framework;
+          context = framework.CastReceiverContext.getInstance();
+          context.addCustomMessageListener(CHANNEL, event => onMessage(message(event.data), event.senderId));
+          context.addEventListener(framework.system.EventType.SENDER_DISCONNECTED, event => onDisconnected(event.senderId));
+          context.start({ skipPlayersLoad: true, disableIdleTimeout: true,
+            customNamespaces: { [CHANNEL]: framework.system.MessageType.JSON },
+            uiConfig: { touchScreenOptimizedApp: true } });
+        } catch (error) { onError(error); }
+      }, () => onError(new Error('Receiver SDK 載入失敗')));
+      return async (data, sender) => context.sendCustomMessage(CHANNEL, sender, data);
+    }
+    let context, session, configuredId;
+    const listen = (_, data) => onMessage(message(data), 'hub');
+    const attach = () => {
+      const current = context.getCurrentSession();
+      if (current === session || !current) return;
+      session?.removeMessageListener(CHANNEL, listen);
+      session = current;
+      session.addMessageListener(CHANNEL, listen);
+      onConnected();
+    };
+    window.__onGCastApiAvailable = available => {
+      if (!available) return onError(new Error('Chrome Cast Sender SDK 無法使用'));
+      const framework = cast.framework;
+      context = framework.CastContext.getInstance();
+      context.addEventListener(framework.CastContextEventType.SESSION_STATE_CHANGED, event => {
+        if ([framework.SessionState.SESSION_STARTED, framework.SessionState.SESSION_RESUMED].includes(event.sessionState)) attach();
+        if (event.sessionState !== framework.SessionState.SESSION_ENDED) return;
+        session?.removeMessageListener(CHANNEL, listen);
+        session = null;
+        onDisconnected();
+      });
+      $('connect').disabled = false;
+    };
+    $('connect').addEventListener('click', async () => {
+      const id = $('app-id').value.trim().toUpperCase();
+      if (!/^[0-9A-F]{8}$/.test(id) || ['08EA6C71', '08DF98AC'].includes(id)) {
+        return onError(new Error('請使用獨立測試 App ID'));
+      }
+      if (configuredId && configuredId !== id) return onError(new Error('切換 App ID 前請重新整理測試頁'));
+      try {
+        if (!configuredId) {
+          context.setOptions({ receiverApplicationId: id, autoJoinPolicy: chrome.cast.AutoJoinPolicy.TAB_AND_ORIGIN_SCOPED });
+          configuredId = id;
+        }
+        if (!context.getCurrentSession()) await context.requestSession();
+        attach();
+      } catch (error) { onError(error); }
+    });
+    script('https://www.gstatic.com/cv/js/sender/v1/cast_sender.js?loadCastFramework=1', null,
+      () => onError(new Error('Sender SDK 載入失敗')));
+    return async data => session.sendMessage(CHANNEL, data);
+  }
+
+  function testSource() {
+    const source = $('source');
+    const pen = source.getContext('2d', { alpha: false });
+    let snapshot;
+    // The optional snapshot is served only from the local test directory.
+    const image = new Image();
+    image.onload = () => { if (image.naturalWidth === WIDTH && image.naturalHeight === HEIGHT) snapshot = image; };
+    image.src = 'reference.png';
+    return (marker, now) => {
+      pen.fillStyle = '#fff';
+      pen.fillRect(0, 0, WIDTH, HEIGHT);
+      if (snapshot) {
+        pen.drawImage(snapshot, 0, 0);
+      } else {
+        pen.fillStyle = '#151515';
+        pen.font = 'bold 72px system-ui';
+        pen.fillText('10:21', 26, 86);
+        pen.font = 'bold 25px system-ui';
+        pen.fillText('未來 24 小時', 28, 147);
+        pen.fillText('家中狀態', 576, 87);
+        for (let i = 0; i < 6; i++) {
+          pen.strokeRect(26, 172 + i * 56, 489, 41);
+          pen.strokeRect(576, 124 + i * 56, 419, 45);
+          pen.font = '13px system-ui';
+          pen.fillText('台北　晴朗　降雨機率 25%　氣溫 23 °C', 36, 197 + i * 56);
+          pen.font = 'bold 17px system-ui';
+          pen.fillText('客廳冷氣　關閉　室內濕度 57%', 588, 153 + i * 56);
+        }
+        for (let i = 0; i < 24; i++) {
+          pen.fillStyle = i % 2 ? '#fff' : '#111';
+          pen.fillRect(30 + i, 520, 1, 12);
+        }
+      }
+      pen.fillStyle = '#182234';
+      pen.fillRect(0, STATIC_HEIGHT, WIDTH, HEIGHT - STATIC_HEIGHT);
+      pen.fillStyle = '#fff';
+      pen.font = '16px system-ui';
+      pen.fillText('移動測試', 18, 568);
+      pen.fillText('點擊回饋', 852, 568);
+      pen.fillRect(121 + (Math.floor(now / 3) % 665), 550, 23, 27);
+      pen.fillStyle = marker ? '#fff' : '#000';
+      pen.fillRect(MARKER_X - 14, MARKER_Y - 14, 29, 29);
+    };
+  }
+
+  function startSender() {
+    $('sender').hidden = false;
+    const paint = testSource();
+    let run = 0, mode, peer, track, interval, remoteVp9 = false, marker = false;
+    let hello, measuring = false;
+    const results = new Map();
+    const note = value => { $('status').textContent = value; };
+    const fail = error => note(error?.message || String(error));
+    const renderReport = () => {
+      $('report').dataset.result = JSON.stringify(Object.fromEntries(results));
+      $('report').textContent = [...results].map(([kind, m]) => {
+        const sharp = m.psnr == null ? '待比較' : m.psnr === 'exact' ? '與參考像素一致' : `${m.psnr} dB`;
+        const latency = m.median == null ? '待量測' : `${m.median} ms（${m.samples} 筆，P95 ${m.p95} ms）`;
+        return `${kind.toUpperCase()} · ${m.codec || '等待影格'} · ${m.width} × ${m.height} · ${m.fps} fps\n` +
+          `清晰度 ${sharp} · 回饋 ${latency}${m.timeouts ? ` · 逾時 ${m.timeouts}` : ''}`;
+      }).join('\n');
+    };
+    function stop() {
+      clearInterval(interval);
+      peer?.close();
+      track?.stop();
+      peer = track = null;
+    }
+    function errorFor(error, token) {
+      if (token !== run) return;
+      stop();
+      fail(error);
+    }
+    async function selectMode(next) {
+      stop();
+      const token = ++run;
+      mode = next;
+      measuring = false;
+      marker = false;
+      results.delete(next);
+      renderReport();
+      $('probe').disabled = true;
+      note(next === 'vp9' ? '正在建立區網 VP9 串流…' : '正在傳送 PNG…');
+      try {
+        await send({ kind: 'mode', mode, run: token });
+        if (token !== run) return;
+        paint(marker, performance.now());
+        if (next === 'png') {
+          let busy = false;
+          let frame = 0;
+          const sendPng = async () => {
+            if (busy || token !== run) return;
+            busy = true;
+            try {
+              paint(marker, performance.now());
+              const url = $('source').toDataURL('image/png');
+              const total = Math.ceil(url.length / CHUNK_SIZE);
+              if (total > MAX_CHUNKS) throw new Error('PNG 超過現有投放的 12 段上限');
+              frame++;
+              for (let i = 0; i < total && token === run; i++) {
+                await send({ kind: 'png', run: token, frame, i, total,
+                  data: url.slice(i * CHUNK_SIZE, (i + 1) * CHUNK_SIZE) });
+              }
+            } catch (error) { errorFor(error, token); }
+            finally { busy = false; }
+          };
+          interval = setInterval(sendPng, 500);
+          await sendPng();
+          return;
+        }
+        const connection = new RTCPeerConnection({ iceServers: [] });
+        peer = connection;
+        const stream = $('source').captureStream(20);
+        [track] = stream.getVideoTracks();
+        track.contentHint = 'detail';
+        const transceiver = peer.addTransceiver(track, { direction: 'sendonly', streams: [stream],
+          sendEncodings: [{ maxBitrate: 2_500_000, maxFramerate: 20 }] });
+        transceiver.setCodecPreferences(codecs(window.RTCRtpSender));
+        interval = setInterval(() => paint(marker, performance.now()), 50);
+        connection.onconnectionstatechange = () => {
+          if (connection.connectionState === 'failed') errorFor(new Error('VP9 區網連線失敗'), token);
+        };
+        const offer = await gather(connection, await connection.createOffer());
+        if (token === run) await send({ kind: 'offer', run: token, sdp: offer.sdp });
+      } catch (error) { errorFor(error, token); }
+    }
+    const send = castTransport((data) => {
+      if (!data) return;
+      if (data.kind === 'capabilities') {
+        clearInterval(hello);
+        remoteVp9 = data.vp9 === true;
+        $('png').disabled = false;
+        $('vp9').disabled = !remoteVp9 || !canSend;
+        note(remoteVp9 && canSend ? '已連線，兩端可協商 VP9 Profile 0。' : '已連線。至少一端未提供 WebRTC VP9，仍可測 PNG。');
+        return;
+      }
+      if (data.run !== run) return;
+      if (data.kind === 'answer' && peer && peer.signalingState === 'have-local-offer') {
+        peer.setRemoteDescription({ type: 'answer', sdp: data.sdp }).catch(error => errorFor(error, data.run));
+      }
+      if (data.kind === 'tap') marker = !marker;
+      if (data.kind === 'error') errorFor(new Error(data.message), data.run);
+      if (data.kind === 'stats') {
+        results.set(mode, data.stats);
+        measuring = data.stats.measuring;
+        $('probe').disabled = !data.stats.width || measuring;
+        if (data.stats.codec) note(`接收端正在顯示 ${data.stats.codec}`);
+        renderReport();
+      }
+    }, () => {
+      // The local BroadcastChannel is assigned after this callback returns.
+      const announce = () => send({ kind: 'hello' }).catch(() => {});
+      clearInterval(hello);
+      hello = setInterval(announce, 800);
+      setTimeout(announce, 0);
+      note('正在確認接收端能力…');
+    }, () => {
+      stop();
+      clearInterval(hello);
+      run++;
+      $('png').disabled = $('vp9').disabled = $('probe').disabled = true;
+      note('Cast 連線已中斷。');
+    }, fail);
+    $('png').addEventListener('click', () => selectMode('png'));
+    $('vp9').addEventListener('click', () => selectMode('vp9'));
+    $('probe').addEventListener('click', () => {
+      if (!mode || measuring) return;
+      measuring = true;
+      $('probe').disabled = true;
+      send({ kind: 'probe', run }).catch(fail);
+    });
+    paint(marker, 0);
+  }
+
+  function startReceiver() {
+    $('receiver').hidden = false;
+    const surface = $('surface');
+    const canvas = surface.getContext('2d', { willReadFrequently: true, alpha: false });
+    const sample = document.createElement('canvas');
+    sample.width = WIDTH;
+    sample.height = HEIGHT;
+    const pixels = sample.getContext('2d', { willReadFrequently: true, alpha: false });
+    let owner, run, mode, peer, chunks, frame = 0, pending, reference;
+    let codec = '', width = 0, height = 0, psnr = null, marker, frames = 0;
+    let observations = [], timeouts = 0, attempts = 0, remaining = 0, nextProbe = 0;
+    let lastReport = performance.now(), lastCompare = 0;
+    const note = text => { $('receiver-note').textContent = text; };
+    const fail = error => {
+      const detail = error?.message || String(error);
+      note(detail);
+      if (owner) send({ kind: 'error', run, message: detail }, owner).catch(() => {});
+    };
+
+    function reset() {
+      peer?.close();
+      peer = null;
+      video.srcObject = null;
+      video.hidden = surface.hidden = true;
+      chunks = pending = marker = null;
+      frame = width = height = frames = timeouts = attempts = remaining = nextProbe = lastCompare = 0;
+      codec = '';
+      psnr = null;
+      observations = [];
+      lastReport = performance.now();
+    }
+
+    function present(source, sourceWidth, sourceHeight) {
+      width = sourceWidth;
+      height = sourceHeight;
+      frames++;
+      const now = performance.now();
+      pixels.drawImage(source, MARKER_X, MARKER_Y, 1, 1, 0, 0, 1, 1);
+      marker = pixels.getImageData(0, 0, 1, 1).data[0] > 128;
+      if (pending && pending.marker !== marker) {
+        observations.push(Math.round(now - pending.at));
+        pending = null;
+        nextProbe = now + 230;
+      }
+      if (now - lastCompare < 1200 || width !== WIDTH || height !== HEIGHT) return;
+      lastCompare = now;
+      pixels.drawImage(source, 0, 0);
+      const actual = pixels.getImageData(0, 0, WIDTH, STATIC_HEIGHT).data;
+      if (mode === 'png') {
+        reference = actual;
+        psnr = 'exact';
+        return;
+      }
+      if (!reference) return;
+      let squareError = 0;
+      for (let i = 0; i < actual.length; i += 4) {
+        for (let c = 0; c < 3; c++) squareError += (actual[i + c] - reference[i + c]) ** 2;
+      }
+      psnr = squareError ? Math.round(10 * Math.log10(255 ** 2 * actual.length * .75 / squareError) * 10) / 10 : 'exact';
+    }
+
+    function probe() {
+      if (!owner || marker == null || pending) return;
+      pending = { marker, at: performance.now() };
+      attempts++;
+      send({ kind: 'tap', run }, owner).catch(fail);
+    }
+
+    async function acceptOffer(data) {
+      const token = run;
+      try {
+        if (!canReceive) throw new Error('Receiver 未提供 WebRTC VP9 Profile 0');
+        peer?.close();
+        const connection = new RTCPeerConnection({ iceServers: [] });
+        peer = connection;
+        connection.ontrack = event => {
+          if (peer !== connection) return;
+          video.srcObject = event.streams[0] || new MediaStream([event.track]);
+          video.hidden = false;
+          video.play().catch(error => { if (peer === connection) fail(error); });
+          if (typeof video.requestVideoFrameCallback !== 'function') {
+            fail(new Error('Receiver 未提供視訊呈現量測 API'));
+            return;
+          }
+          const next = (_, metadata) => {
+            if (peer !== connection) return;
+            present(video, metadata.width, metadata.height);
+            video.requestVideoFrameCallback(next);
+          };
+          video.requestVideoFrameCallback(next);
+        };
+        connection.onconnectionstatechange = () => {
+          if (peer === connection && connection.connectionState === 'failed') fail(new Error('VP9 區網連線失敗'));
+        };
+        await connection.setRemoteDescription({ type: 'offer', sdp: data.sdp });
+        const answer = await gather(connection, await connection.createAnswer());
+        if (peer === connection && token === run) await send({ kind: 'answer', run, sdp: answer.sdp }, owner);
+      } catch (error) { if (token === run) fail(error); }
+    }
+
+    function acceptPng(data) {
+      const { i, total } = data;
+      if (!Number.isSafeInteger(data.frame) || data.frame <= frame || !Number.isInteger(i) || !Number.isInteger(total) ||
+          total < 1 || total > MAX_CHUNKS || i < 0 || i >= total ||
+          typeof data.data !== 'string' || !data.data.length || data.data.length > CHUNK_SIZE) return;
+      if (i === 0) chunks = { frame: data.frame, total, parts: [] };
+      if (!chunks || chunks.frame !== data.frame || chunks.total !== total || chunks.parts.length !== i) return;
+      chunks.parts.push(data.data);
+      if (chunks.parts.length !== total) return;
+      const url = chunks.parts.join('');
+      chunks = null;
+      if (!/^data:image\/png;base64,[a-zA-Z0-9+/]+={0,2}$/.test(url)) return;
+      const token = run;
+      const image = new Image();
+      image.onload = () => {
+        if (run !== token || data.frame <= frame) return;
+        frame = data.frame;
+        if (image.naturalWidth !== WIDTH || image.naturalHeight !== HEIGHT) return;
+        canvas.drawImage(image, 0, 0);
+        surface.hidden = false;
+        codec = 'PNG';
+        present(surface, image.naturalWidth, image.naturalHeight);
+      };
+      image.src = url;
+    }
+
+    const send = castTransport((data, sender) => {
+      if (!data || (owner && sender !== owner)) return;
+      if (data.kind === 'hello') {
+        owner = sender;
+        send({ kind: 'capabilities', vp9: canReceive }, owner).catch(fail);
+        return;
+      }
+      if (!owner) return;
+      if (data.kind === 'mode' && ['png', 'vp9'].includes(data.mode)) {
+        reset();
+        run = data.run;
+        mode = data.mode;
+        note(`等待 ${mode.toUpperCase()} 影格…`);
+        return;
+      }
+      if (data.run !== run) return;
+      if (data.kind === 'offer' && mode === 'vp9') acceptOffer(data);
+      if (data.kind === 'png' && mode === 'png') acceptPng(data);
+      if (data.kind === 'probe' && width && !pending && remaining === 0) {
+        observations = [];
+        attempts = timeouts = 0;
+        remaining = 8;
+      }
+    }, () => {}, sender => {
+      if (sender !== owner) return;
+      reset();
+      owner = mode = run = null;
+      reference = null;
+      note('等待測試用 Sender…');
+    }, fail);
+
+    $('receiver').addEventListener('pointerdown', event => {
+      if (event.isTrusted && event.isPrimary && !remaining) probe();
+    });
+    setInterval(() => {
+      const now = performance.now();
+      if (pending && now - pending.at > 2500) {
+        pending = null;
+        timeouts++;
+        nextProbe = now + 300;
+      }
+      if (remaining && !pending && now >= nextProbe) {
+        remaining--;
+        probe();
+      }
+    }, 50);
+    setInterval(async () => {
+      if (!owner || !mode) return;
+      const token = run;
+      if (peer) {
+        const stats = await peer.getStats().catch(() => null);
+        if (run !== token) return;
+        const inbound = stats && [...stats.values()].find(entry => entry.type === 'inbound-rtp' && entry.kind === 'video');
+        codec = (inbound && stats.get(inbound.codecId)?.mimeType) || '';
+      }
+      const now = performance.now();
+      const fps = Math.round(10000 * frames / (now - lastReport)) / 10;
+      lastReport = now;
+      frames = 0;
+      const sorted = [...observations].sort((a, b) => a - b);
+      const percentile = fraction => sorted[Math.ceil(sorted.length * fraction) - 1] ?? null;
+      const stats = { codec, width, height, fps, psnr, median: percentile(.5), p95: percentile(.95),
+        attempts, timeouts, samples: sorted.length, measuring: Boolean(remaining || pending) };
+      note(`${codec || mode.toUpperCase()} · ${width} × ${height} · ${fps} fps · 回饋 ${stats.median ?? '—'} ms`);
+      send({ kind: 'stats', run, stats }, owner).catch(() => {});
+    }, 1000);
+  }
+
+  if (receiver) startReceiver();
+  else startSender();
+})();
+</script>
+</body>
+</html>
