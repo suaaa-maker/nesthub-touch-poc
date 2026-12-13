@@ -21,6 +21,7 @@
       background: #0b1322; color: #edf5ff; font: 16px/1.4 system-ui, sans-serif; pointer-events: none;
     }
     touch-controls { opacity: 0 !important; pointer-events: none !important; }
+    .benchmark-frame { position: absolute; z-index: 3; inset: 0; width: 100%; height: 100%; border: 0; }
   </style>
 </head>
 <body>
@@ -31,6 +32,7 @@
   (() => {
     'use strict';
     const CHANNEL = 'urn:x-cast:com.example.nesthub.desktopmirror';
+    const BENCHMARK_CHANNEL = 'urn:x-cast:com.example.nesthub.vp9ab';
     const MAX_IMAGE_LENGTH = 36_000;
     const CHUNK_SIZE = 30_000;
     const MAX_CHUNKS = 12;
@@ -51,6 +53,44 @@
     let sendToSender;
     let gesture = null;
     let suppressClickUntil = 0;
+    let benchmark = null;
+
+    function closeBenchmark(preempted = false) {
+      if (!benchmark) return;
+      const { frame, sender, context } = benchmark;
+      benchmark = null;
+      frame.remove();
+      if (preempted) {
+        try { context.sendCustomMessage(BENCHMARK_CHANNEL, sender, { kind: 'preempted' }); }
+        catch (error) { console.debug('Benchmark sender unavailable', error); }
+      }
+    }
+
+    function acceptBenchmark(event, context) {
+      const sender = event.senderId;
+      const data = event.data;
+      if (typeof sender !== 'string' || !sender || !data || (benchmark && benchmark.sender !== sender)) return;
+      if (owner) {
+        if (data.kind === 'hello') context.sendCustomMessage(BENCHMARK_CHANNEL, sender, { kind: 'busy' });
+        return;
+      }
+      if (!benchmark) {
+        if (data.kind !== 'hello') return;
+        const frame = document.createElement('iframe');
+        frame.className = 'benchmark-frame';
+        frame.title = 'Nest Hub PNG／VP9 測試';
+        frame.src = new URL('vp9-ab.html?role=embedded-receiver', location.href).href;
+        benchmark = { frame, sender, context };
+        document.body.appendChild(frame);
+      }
+      benchmark.frame.contentWindow.postMessage({ type: 'vp9-ab:receive', payload: data }, location.origin);
+    }
+
+    window.addEventListener('message', event => {
+      if (event.origin !== location.origin || event.source !== benchmark?.frame.contentWindow ||
+          event.data?.type !== 'vp9-ab:send') return;
+      benchmark.context.sendCustomMessage(BENCHMARK_CHANNEL, benchmark.sender, event.data.payload);
+    });
 
     function showResolution() {
       if (!debugResolution) return;
@@ -82,6 +122,7 @@
     }
 
     function showFrame(sender, id, stream, source) {
+      closeBenchmark(true);
       owner = sender;
       refreshExpiry();
       const image = new Image();
@@ -122,6 +163,7 @@
     function acceptMessage(sender, data) {
       if (typeof sender !== 'string' || !sender || !data || (owner && owner !== sender)) return;
       if (data.kind === 'hello' && data.frameChunks === 1) {
+        closeBenchmark(true);
         sendToSender(sender, { kind: 'capabilities', frameChunks: 1, chunkSize: CHUNK_SIZE });
         return;
       }
@@ -240,16 +282,21 @@
         const events = framework.system.EventType;
         sendToSender = (sender, data) => context.sendCustomMessage(CHANNEL, sender, data);
         context.addCustomMessageListener(CHANNEL, event => acceptMessage(event.senderId, event.data));
+        context.addCustomMessageListener(BENCHMARK_CHANNEL, event => acceptBenchmark(event, context));
         context.addEventListener(events.READY, hideMediaOverlay);
         context.addEventListener(events.SENDER_DISCONNECTED, event => {
           if (event.senderId === owner) clearFrame();
+          if (event.senderId === benchmark?.sender) closeBenchmark();
         });
         context.start({
           skipPlayersLoad: true,
           disableIdleTimeout: true,
           versionCode: VERSION,
           uiConfig: { touchScreenOptimizedApp: true },
-          customNamespaces: { [CHANNEL]: framework.system.MessageType.JSON }
+          customNamespaces: {
+            [CHANNEL]: framework.system.MessageType.JSON,
+            [BENCHMARK_CHANNEL]: framework.system.MessageType.JSON
+          }
         });
       } catch (error) {
         status.textContent = 'Cast Receiver 啟動失敗';
